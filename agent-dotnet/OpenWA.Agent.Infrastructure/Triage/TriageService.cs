@@ -5,6 +5,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.ChatCompletion;
 using OpenWA.Agent.Core;
+using OpenWA.Agent.Infrastructure.Security;
+using OpenWA.Agent.Infrastructure.Audit;
 
 namespace OpenWA.Agent.Infrastructure.Triage;
 
@@ -26,11 +28,15 @@ public sealed partial class TriageService
     private readonly WhatsAppSender _whatsApp;
     private readonly GitHubIssues _gitHub;
     private readonly SystemPromptProvider _prompts;
+    private readonly OwnerGate _gate;
+    private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
     public TriageService(Kernel kernel, TriageStore store, TriageSettingsProvider settings, WhatsAppSender whatsApp,
-        GitHubIssues gitHub, SystemPromptProvider prompts, ILogger<TriageService> logger)
+        GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, AuditLog audit, ILogger<TriageService> logger)
     {
+        _gate = gate;
+        _audit = audit;
         _kernel = kernel;
         _store = store;
         _settings = settings;
@@ -57,12 +63,22 @@ public sealed partial class TriageService
         var chatId = payload.ChatId ?? payload.From ?? string.Empty;
         if (chatId.Length == 0) return;
 
-        if (OwnerCommandParser.IsOwner(chatId, s.Owner))
+        // Every incoming message starts a request: the events it causes share this correlation id.
+        AuditLog.BeginRequest();
+        var isOwner = OwnerCommandParser.IsOwner(chatId, s.Owner);
+        var ignored = !isOwner && IsIgnoredChat(chatId, payload, s);
+        await _audit.LogAsync(isOwner ? "owner" : "contact", "message.in", MessageText(payload),
+            new { chat = chatId, type = payload.Type, id = payload.Id }, ignored ? "ignored" : null);
+
+        if (isOwner)
         {
-            await HandleOwnerAsync(session, chatId, payload, s, ct);
+            if (await _gate.AllowAsync(session, chatId, MessageText(payload), s, ct))
+            {
+                await HandleOwnerAsync(session, chatId, payload, s, ct);
+            }
             return;
         }
-        if (IsIgnoredChat(chatId, payload, s))
+        if (ignored)
         {
             _logger.LogInformation("Triage: message from {ChatId} ignored (group or broadcast)", chatId);
             return;

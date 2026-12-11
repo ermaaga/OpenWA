@@ -1,3 +1,5 @@
+using OpenWA.Agent.Infrastructure.Audit;
+using OpenWA.Agent.Infrastructure.Security;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.SemanticKernel;
@@ -36,6 +38,11 @@ public static class DependencyInjection
         // Triage workflow (summaries to the owner, GitHub issues)
         services.AddSingleton(new TriageStore(options.TriageStateFile));
         services.AddSingleton<TriageSettingsProvider>();
+        // Owner second factor (TOTP), audit shared with the phone's dashboard
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton<AuditLog>();
+        services.AddSingleton<OwnerAuthService>();
+        services.AddSingleton<OwnerGate>();
         services.AddSingleton<WhatsAppSender>();
         services.AddSingleton<GitHubIssues>();
         services.AddSingleton<TriageService>();

@@ -10,5 +10,13 @@ public class AgentOptions
     public string TriageFile { get; set; } = "triage.json";
     public string TriageStateFile { get; set; } = "triage-state.json";
     public string GitHubTokenFile { get; set; } = "github.key";
+    /// <summary>Base32 TOTP secret of the owner's authenticator app (owner_auth in triage.json).</summary>
+    public string TotpSecretFile { get; set; } = "totp.key";
+    /// <summary>Owner session, failed attempts and lockout, kept across restarts.</summary>
+    public string OwnerAuthStateFile { get; set; } = "owner-auth-state.json";
+    /// <summary>Shared secret OpenWA signs webhooks with (X-OpenWA-Signature). Empty file path = no check.</summary>
+    public string WebhookSecretFile { get; set; } = "webhook.secret";
+    /// <summary>SQLite audit database shared with the dashboard. Empty = audit disabled.</summary>
+    public string AuditDb { get; set; } = string.Empty;
     public string LlmEndpoint { get; set; } = "https://integrate.api.nvidia.com/v1"; // For NVIDIA or OpenAI compatible
 }

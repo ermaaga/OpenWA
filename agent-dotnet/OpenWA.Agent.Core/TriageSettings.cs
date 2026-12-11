@@ -39,6 +39,10 @@ public class TriageSettings
     [JsonPropertyName("default_repo")]
     public string? DefaultRepo { get; set; }
 
+    /// <summary>Second factor (TOTP) required before the owner's commands are accepted.</summary>
+    [JsonPropertyName("owner_auth")]
+    public OwnerAuthSettings OwnerAuth { get; set; } = new();
+
     /// <summary>Log WhatsApp messages and GitHub issues instead of sending/creating them.</summary>
     [JsonPropertyName("dry_run")]
     public bool DryRun { get; set; }

@@ -1,14 +1,19 @@
+using OpenWA.Agent.Infrastructure.Security;
 using OpenWA.Agent.Infrastructure.Triage;
 
-/// <summary>Every 15 seconds sends the owner the triage summaries that are due.</summary>
+/// <summary>Every 15 seconds sends the owner the triage summaries that are due and reports an expired MFA session.</summary>
 public sealed class TriageWorker : BackgroundService
 {
     private readonly TriageService _triage;
+    private readonly OwnerGate _gate;
+    private readonly TriageSettingsProvider _settings;
     private readonly ILogger<TriageWorker> _logger;
 
-    public TriageWorker(TriageService triage, ILogger<TriageWorker> logger)
+    public TriageWorker(TriageService triage, OwnerGate gate, TriageSettingsProvider settings, ILogger<TriageWorker> logger)
     {
         _triage = triage;
+        _gate = gate;
+        _settings = settings;
         _logger = logger;
     }
 
@@ -20,6 +25,7 @@ public sealed class TriageWorker : BackgroundService
             try
             {
                 await _triage.ProcessDueAsync(stoppingToken);
+                await _gate.CheckExpiryAsync(_settings.Get(), stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

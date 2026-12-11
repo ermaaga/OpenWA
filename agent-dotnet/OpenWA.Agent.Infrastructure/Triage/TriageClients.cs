@@ -1,3 +1,4 @@
+using OpenWA.Agent.Infrastructure.Audit;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -51,11 +52,13 @@ public sealed class TriageSettingsProvider
 public sealed class WhatsAppSender
 {
     private readonly IHttpClientFactory _factory;
+    private readonly AuditLog _audit;
     private readonly ILogger<WhatsAppSender> _logger;
 
-    public WhatsAppSender(IHttpClientFactory factory, ILogger<WhatsAppSender> logger)
+    public WhatsAppSender(IHttpClientFactory factory, AuditLog audit, ILogger<WhatsAppSender> logger)
     {
         _factory = factory;
+        _audit = audit;
         _logger = logger;
     }
 
@@ -64,16 +67,21 @@ public sealed class WhatsAppSender
         if (dryRun)
         {
             _logger.LogInformation("[DRY RUN] WhatsApp to {ChatId}: {Text}", chatId, text);
+            await _audit.LogAsync("agent", "message.out", text, new { chat = chatId, dry_run = true }, "dry_run");
             return;
         }
+        var started = Environment.TickCount64;
         var client = _factory.CreateClient("McpClient_OpenWA");
         var response = await client.PostAsJsonAsync($"/api/sessions/{Uri.EscapeDataString(session)}/messages/send-text", new { chatId, text }, ct);
         if (!response.IsSuccessStatusCode)
         {
             var body = await response.Content.ReadAsStringAsync(ct);
+            await _audit.LogAsync("agent", "message.out", text, new { chat = chatId, status = (int)response.StatusCode },
+                "error", Environment.TickCount64 - started);
             throw new InvalidOperationException($"OpenWA send-text failed ({(int)response.StatusCode}): {body[..Math.Min(body.Length, 200)]}");
         }
         _logger.LogInformation("WhatsApp message sent to {ChatId} ({Length} chars)", chatId, text.Length);
+        await _audit.LogAsync("agent", "message.out", text, new { chat = chatId }, "sent", Environment.TickCount64 - started);
     }
 }
 
