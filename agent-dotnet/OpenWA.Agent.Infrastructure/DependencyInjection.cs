@@ -51,7 +51,7 @@ public static class DependencyInjection
         {
             client.BaseAddress = new Uri(options.DashboardUrl);
             client.DefaultRequestHeaders.Add("X-Dash", "1");
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = TimeSpan.FromSeconds(90); // restarting Tailscale waits for the old process to exit
         });
         services.AddSingleton<WhatsAppSender>();
         services.AddSingleton<GitHubIssues>();

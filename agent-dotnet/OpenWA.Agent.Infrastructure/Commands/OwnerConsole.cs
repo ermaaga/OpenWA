@@ -17,7 +17,10 @@ public sealed partial class OwnerConsole
     public static readonly TimeSpan ConfirmWindow = TimeSpan.FromMinutes(2);
 
     /// <summary>Services the owner talks to the bot through: stopping them cuts the conversation.</summary>
-    private static readonly HashSet<string> ChannelServices = new(StringComparer.OrdinalIgnoreCase) { "agent", "openwa", "tailscale" };
+    private static readonly HashSet<string> ChannelServices = new(StringComparer.OrdinalIgnoreCase) { "agent", "openwa" };
+
+    /// <summary>Remote access (dashboard, SSH from outside). WhatsApp does not go through it.</summary>
+    private const string RemoteAccessService = "tailscale";
 
     private readonly DashboardClient _dashboard;
     private readonly AuditLog _audit;
@@ -137,11 +140,15 @@ public sealed partial class OwnerConsole
         await _audit.LogAsync("agent", "confirm.request", Describe(cmd, s.Label),
             new { verb = cmd.Verb.ToString(), service = cmd.Service, expires_at = OwnerGate.Iso(expires) });
 
-        var warning = cmd.Verb == SystemVerb.Stop && ChannelServices.Contains(s.Name)
-            ? "\n⚠️ Attenzione: dopo non potrai più scrivermi finché non lo riaccendi dalla dashboard."
-            : cmd.Verb == SystemVerb.Restart && ChannelServices.Contains(s.Name)
-                ? "\nDurante il riavvio (circa un minuto) non riceverò messaggi."
-                : "";
+        var remote = s.Name.Equals(RemoteAccessService, StringComparison.OrdinalIgnoreCase);
+        var warning = (cmd.Verb, ChannelServices.Contains(s.Name), remote) switch
+        {
+            (SystemVerb.Stop, true, _) => "\n⚠️ Attenzione: dopo non potrai più scrivermi finché non lo riaccendi dalla dashboard.",
+            (SystemVerb.Restart, true, _) => "\nDurante il riavvio (circa un minuto) non riceverò messaggi.",
+            (SystemVerb.Stop, _, true) => "\n⚠️ Attenzione: perdi la dashboard e l'SSH da fuori casa. WhatsApp continua a funzionare: per riaccenderlo scrivimi «avvia tailscale».",
+            (SystemVerb.Restart, _, true) => "\nPer qualche secondo la dashboard e l'SSH da fuori non rispondono; WhatsApp continua a funzionare.",
+            _ => "",
+        };
         await say($"Vuoi {Verb(cmd.Verb)} {s.Label}?{warning}\nRispondi «sì» entro 2 minuti, «no» per annullare.");
     }
 

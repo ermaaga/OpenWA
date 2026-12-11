@@ -65,6 +65,7 @@ public sealed class FakeDashboard : HttpMessageHandler
           {"name":"n8n","label":"n8n","running":true,"uptime":90000,"rss":500000000,"protect":null,"has_log":true},
           {"name":"openwa","label":"OpenWA","running":true,"uptime":7200,"protect":null,"has_log":true},
           {"name":"llm","label":"LLM","running":false,"protect":null,"has_log":true},
+          {"name":"tailscale","label":"Tailscale","running":true,"protect":"confirm","has_log":true},
           {"name":"dashboard","label":"Dashboard","running":true,"protect":"self","has_log":true}],
          "phone":{"battery":75.0,"charging":false,"cpu_temp":29.0,"mem_total":5840433152,"mem_avail":1609293824,"disk_free":74795081728,"wifi_rssi":-69.0}}
         """;
@@ -112,7 +113,7 @@ public class OwnerConsoleTests
     public async Task Status_ListsServices()
     {
         Assert.True(await Send("stato"));
-        Assert.Contains("3/4 attivi", _said[^1]);
+        Assert.Contains("4/5 attivi", _said[^1]);
         Assert.Contains("⚪ LLM · fermo", _said[^1]);
         Assert.Contains("🟢 n8n · da 1 g", _said[^1]);
     }
@@ -176,6 +177,16 @@ public class OwnerConsoleTests
     {
         await Send("ferma whatsapp");
         Assert.Contains("non potrai più scrivermi", _said[^1]);
+    }
+
+    [Fact]
+    public async Task RestartingTailscale_SaysWhatsAppKeepsWorking()
+    {
+        await Send("riavvia vpn");
+        Assert.Contains("Vuoi riavviare Tailscale?", _said[^1]);
+        Assert.Contains("WhatsApp continua a funzionare", _said[^1]);
+        Assert.True(await Send("sì"));
+        Assert.Equal(["/api/tailscale/restart"], _dash.Actions);
     }
 
     [Fact]
