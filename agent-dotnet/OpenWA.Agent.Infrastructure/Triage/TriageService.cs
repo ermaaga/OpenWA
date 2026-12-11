@@ -97,12 +97,11 @@ public sealed partial class TriageService
             var r = LatestOpen(state.Requests, chatId);
             // Another message of the same burst may have opened the new request meanwhile: join it.
             var startNew = r is null || (newTopic && r.Code == latest!.Code);
-            if (startNew)
+            if (startNew || r is null)
             {
                 r = new TriageRequest { Code = state.NextCode++, ChatId = chatId, CreatedAt = now };
                 state.Requests.Add(r);
             }
-            r = r!;
             r.Messages.Add(new TriageMessage { At = now, Type = payload.Type ?? "text", Text = text });
             if (r.Messages.Count > MaxMessagesPerRequest)
             {
