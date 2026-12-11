@@ -13,6 +13,10 @@ public enum OwnerAction
     Help,
     /// <summary>Move the latest messages of a request into a new one. Text: how many (optional).</summary>
     Split,
+    /// <summary>List the requests archived automatically (noise / spam).</summary>
+    Discarded,
+    /// <summary>Reopen a closed request (e.g. one archived automatically by mistake).</summary>
+    Reopen,
 }
 
 /// <param name="Code">Request code (#12) written in the message or found in the quoted summary.</param>
@@ -40,6 +44,12 @@ public static partial class OwnerCommandParser
     [GeneratedRegex(@"^(?:dividi|separa|dividila|separala)\b\D*(\d{1,3})?", RegexOptions.IgnoreCase)]
     private static partial Regex SplitRx();
 
+    [GeneratedRegex(@"^(?:scartate|scartati|scartate\?|archiviate|spam)\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex DiscardedRx();
+
+    [GeneratedRegex(@"^(?:riapri|riaprila|ripristina)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ReopenRx();
+
     [GeneratedRegex(@"^(?:ignora|chiudi|archivia|lascia\s+stare)\b", RegexOptions.IgnoreCase)]
     private static partial Regex IgnoreRx();
 
@@ -62,6 +72,8 @@ public static partial class OwnerCommandParser
 
         if (ListRx().IsMatch(rest)) return new(OwnerAction.List, code, null);
         if (HelpRx().IsMatch(rest)) return new(OwnerAction.Help, code, null);
+        if (DiscardedRx().IsMatch(rest)) return new(OwnerAction.Discarded, code, null);
+        if (ReopenRx().IsMatch(rest)) return new(OwnerAction.Reopen, code, null);
         if (IssueRx().Match(rest) is { Success: true } issue) return new(OwnerAction.Issue, code, issue.Groups[1].Value.Trim());
         if (ReplyRx().Match(rest) is { Success: true } reply) return new(OwnerAction.Reply, code, reply.Groups[1].Value.Trim());
         if (SplitRx().Match(rest) is { Success: true } split)

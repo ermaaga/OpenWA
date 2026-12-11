@@ -12,6 +12,20 @@ public static class TriageStatus
     public const string Closed = "closed";
 }
 
+public static class TriageKind
+{
+    /// <summary>Software work: the summary proposes a GitHub issue.</summary>
+    public const string Development = "development";
+    /// <summary>Anything else that needs the owner (appointments, questions, quotes).</summary>
+    public const string Request = "request";
+    /// <summary>Greetings, thanks, emoji, stickers: archived without reply or summary.</summary>
+    public const string Noise = "noise";
+    /// <summary>Advertising, chain messages, suspicious links: archived without reply or summary.</summary>
+    public const string Spam = "spam";
+
+    public static bool IsDiscarded(string? kind) => kind is Noise or Spam;
+}
+
 public sealed class TriageMessage
 {
     public DateTimeOffset At { get; set; }
@@ -28,6 +42,9 @@ public sealed class TriageRequest
     public List<TriageMessage> Messages { get; set; } = new();
     public string? Summary { get; set; }
     public bool LooksLikeDevelopment { get; set; }
+    /// <summary>development | request | noise | spam (see <see cref="TriageKind"/>); null until classified.</summary>
+    public string? Kind { get; set; }
+    public DateTimeOffset? RemindedAt { get; set; }
     public bool AckSent { get; set; }
     /// <summary>Messages covered by the first summary sent to the owner (the rest arrived later).</summary>
     public int SummarizedCount { get; set; }
@@ -36,7 +53,7 @@ public sealed class TriageRequest
     public DateTimeOffset UpdatedAt { get; set; }
     public DateTimeOffset? NotifiedAt { get; set; }
     public DateTimeOffset? ClosedAt { get; set; }
-    /// <summary>issue | replied | ignored</summary>
+    /// <summary>issue | replied | ignored | auto-noise | auto-spam</summary>
     public string? Outcome { get; set; }
     public string? IssueUrl { get; set; }
 

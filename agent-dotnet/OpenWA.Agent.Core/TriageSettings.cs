@@ -23,6 +23,10 @@ public class TriageSettings
     [JsonPropertyName("ignore_groups")]
     public bool IgnoreGroups { get; set; } = true;
 
+    /// <summary>Remind the owner of requests still waiting after this many days (0 = never).</summary>
+    [JsonPropertyName("remind_days")]
+    public int RemindDays { get; set; } = 7;
+
     /// <summary>Closed requests are deleted this many days after being closed.</summary>
     [JsonPropertyName("retention_days")]
     public int RetentionDays { get; set; } = 30;

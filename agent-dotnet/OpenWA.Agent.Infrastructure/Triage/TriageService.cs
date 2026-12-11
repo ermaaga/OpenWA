@@ -76,7 +76,7 @@ public sealed partial class TriageService
         var newTopic = latest is { NotifiedAt: not null } && !await SameTopicAsync(latest, text, ct);
 
         var now = DateTimeOffset.Now;
-        var (code, ackNeeded) = await _store.UpdateAsync(state =>
+        var (code, toClassify) = await _store.UpdateAsync(state =>
         {
             var r = LatestOpen(state.Requests, chatId);
             // Another message of the same burst may have opened the new request meanwhile: join it.
@@ -97,13 +97,25 @@ public sealed partial class TriageService
             r.Status = TriageStatus.Collecting;
             r.UpdatedAt = now;
             r.NotifyFailures = 0;
-            // Marked before sending, so a burst of messages gets a single acknowledgement.
-            var ack = !r.AckSent;
-            r.AckSent = true;
-            return (r.Code, ack);
+            // Until the person is acknowledged the request is (re)classified with every new message.
+            return (r.Code, r.AckSent ? null : r.Messages.ToList());
         });
         _logger.LogInformation("Triage: message stored in request #{Code} from {ChatId}{NewTopic}", code, chatId,
             newTopic ? " (new topic)" : string.Empty);
+        if (toClassify is null) return;
+
+        var kind = await ClassifyAsync(code, toClassify, ct);
+        // Set the flag atomically: of a burst of messages, only one sends the acknowledgement.
+        var ackNeeded = await _store.UpdateAsync(state =>
+        {
+            var r = state.Requests.FirstOrDefault(x => x.Code == code);
+            if (r is null || r.AckSent || r.Status == TriageStatus.Closed) return false;
+            r.Kind = kind;
+            if (TriageKind.IsDiscarded(kind)) return false;
+            r.AckSent = true;
+            return true;
+        });
+        _logger.LogInformation("Triage: request #{Code} classified as {Kind}", code, kind);
 
         if (ackNeeded)
         {
@@ -116,6 +128,48 @@ public sealed partial class TriageService
                 _logger.LogError(ex, "Triage: acknowledgement to {ChatId} failed", chatId);
             }
         }
+    }
+
+    /// <summary>Message types that never need an answer, whatever the model says.</summary>
+    private static readonly HashSet<string> SilentTypes = new(StringComparer.OrdinalIgnoreCase)
+        { "sticker", "reaction", "revoked", "e2e_notification", "notification_template", "call_log", "ciphertext", "protocol" };
+
+    /// <summary>Kind decided without the model: stickers, reactions and emoji-only messages are noise.</summary>
+    public static string? QuickKind(IReadOnlyList<TriageMessage> messages)
+    {
+        if (messages.Count == 0) return TriageKind.Noise;
+        var silent = messages.All(m => SilentTypes.Contains(m.Type) ||
+                                       (m.Type == "chat" || m.Type == "text") && !m.Text.Any(char.IsLetterOrDigit));
+        return silent ? TriageKind.Noise : null;
+    }
+
+    private async Task<string> ClassifyAsync(int code, IReadOnlyList<TriageMessage> messages, CancellationToken ct)
+    {
+        if (QuickKind(messages) is { } quick) return quick;
+        try
+        {
+            var answer = await CompleteAsync(
+                "Classifica i messaggi WhatsApp ricevuti da un'azienda di sviluppo software. Rispondi SOLO con JSON " +
+                "{\"kind\": \"development|request|noise|spam\"}.\n" +
+                "development: bug, errori, nuove funzionalità o modifiche a software, app, siti, gestionali.\n" +
+                "request: qualunque altra cosa che richiede un'azione o una risposta del titolare (appuntamenti, domande, " +
+                "preventivi, pagamenti, informazioni, anche solo \"mi richiami?\").\n" +
+                "noise: solo saluti, ringraziamenti, conferme (\"ok\", \"perfetto\", \"grazie\"), auguri, emoji, senza nulla da fare.\n" +
+                "spam: pubblicità non richiesta, catene, truffe, link sospetti, offerte commerciali generiche.\n" +
+                "Se hai dubbi tra request e un'altra categoria, scegli request.",
+                string.Join("\n", messages.Select(m => m.Text)), ct);
+            if (TryParseJson(answer) is { } json && json.TryGetProperty("kind", out var k) &&
+                k.GetString() is TriageKind.Development or TriageKind.Request or TriageKind.Noise or TriageKind.Spam)
+            {
+                return k.GetString()!;
+            }
+            _logger.LogWarning("Triage: classification of #{Code} was not valid JSON, treating it as a request", code);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Triage: classification of #{Code} failed, treating it as a request", code);
+        }
+        return TriageKind.Request;
     }
 
     public static TriageRequest? LatestOpen(IEnumerable<TriageRequest> requests, string chatId) =>
@@ -180,12 +234,19 @@ public sealed partial class TriageService
             .Where(r => r.Status == TriageStatus.Collecting && now - r.LastMessageAt >= debounce && r.NotifyFailures < MaxNotifyFailures)
             .ToList();
 
-        foreach (var r in due)
+        foreach (var r in due.Where(r => TriageKind.IsDiscarded(r.Kind) && !r.AckSent))
+        {
+            await CloseAsync(r.Code, "auto-" + r.Kind, null);
+            _logger.LogInformation("Triage: request #{Code} archived automatically ({Kind}), no reply and no summary", r.Code, r.Kind);
+        }
+
+        foreach (var r in due.Where(r => !(TriageKind.IsDiscarded(r.Kind) && !r.AckSent)))
         {
             var count = r.Messages.Count;
             try
             {
-                var (summary, development) = await SummarizeAsync(r, ct);
+                var (summary, looksDev) = await SummarizeAsync(r, ct);
+                var development = r.Kind == TriageKind.Development || (r.Kind is null && looksDev);
                 await _whatsApp.SendAsync(r.Session, OwnerChatId(s.Owner), Notification(r, summary, development, s), s.DryRun, ct);
                 await _store.UpdateAsync(state =>
                 {
@@ -213,10 +274,41 @@ public sealed partial class TriageService
             }
         }
 
+        await RemindAsync(s, now, ct);
+
         var cutoff = now.AddDays(-Math.Max(1, s.RetentionDays));
         var removed = await _store.UpdateAsync(state =>
             state.Requests.RemoveAll(x => x.Status == TriageStatus.Closed && x.ClosedAt < cutoff));
         if (removed > 0) _logger.LogInformation("Triage: deleted {Count} requests closed more than {Days} days ago", removed, s.RetentionDays);
+    }
+
+    /// <summary>One message listing the requests still waiting for instructions after RemindDays.</summary>
+    private async Task RemindAsync(TriageSettings s, DateTimeOffset now, CancellationToken ct)
+    {
+        if (s.RemindDays <= 0) return;
+        var limit = TimeSpan.FromDays(s.RemindDays);
+        var stale = (await _store.ReadAsync()).Requests
+            .Where(r => r.Status == TriageStatus.Pending && r.NotifiedAt is { } n && now - (r.RemindedAt ?? n) >= limit)
+            .OrderBy(r => r.Code).ToList();
+        if (stale.Count == 0) return;
+        var text = $"⏰ {(stale.Count == 1 ? "Una richiesta aspetta" : $"{stale.Count} richieste aspettano")} da più di {(s.RemindDays == 1 ? "un giorno" : $"{s.RemindDays} giorni")}:\n" +
+                   string.Join("\n", stale.Select(r => $"#{r.Code} {Phone(r.ChatId)} ({r.NotifiedAt:dd/MM}) — {Truncate(r.Summary ?? "", 100)}")) +
+                   "\n\nRispondi con #codice issue / rispondi: … / ignora.";
+        try
+        {
+            await _whatsApp.SendAsync(stale[0].Session, OwnerChatId(s.Owner), text, s.DryRun, ct);
+            var codes = stale.Select(r => r.Code).ToHashSet();
+            await _store.UpdateAsync(state =>
+            {
+                foreach (var r in state.Requests.Where(x => codes.Contains(x.Code))) r.RemindedAt = now;
+                return 0;
+            });
+            _logger.LogInformation("Triage: reminder sent for {Count} requests", stale.Count);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Triage: reminder failed");
+        }
     }
 
     private async Task<(string Summary, bool Development)> SummarizeAsync(TriageRequest r, CancellationToken ct)
@@ -258,12 +350,14 @@ public sealed partial class TriageService
         sb.AppendLine($"({r.Messages.Count} {(r.Messages.Count == 1 ? "messaggio" : "messaggi")}, ultimo alle {r.LastMessageAt:HH:mm})");
         sb.AppendLine();
         sb.AppendLine("Rispondi citando questo messaggio, oppure scrivi #" + r.Code + " seguito da:");
-        sb.AppendLine(repo is null
+        var issueLine = repo is null
             ? "• issue <repository> — creo una issue su GitHub"
-            : $"• issue — creo una issue su {repo}{(development ? " (sembra sviluppo)" : "")}");
+            : $"• issue — creo una issue su {repo}";
+        if (development) sb.AppendLine(issueLine + " (sembra sviluppo)");
         sb.AppendLine("• rispondi: <testo> — lo mando alla persona");
         if (r.NotifiedAt is not null) sb.AppendLine("• dividi — se i nuovi messaggi sono un'altra richiesta");
         sb.Append("• ignora — archivio la richiesta");
+        if (!development) sb.AppendLine().Append(issueLine.Replace("• issue", "• issue (se serve)"));
         return sb.ToString();
     }
 
@@ -292,10 +386,16 @@ public sealed partial class TriageService
                         ? "Nessuna richiesta aperta."
                         : "Richieste aperte:\n" + string.Join("\n", open.Select(r =>
                             $"#{r.Code} {Phone(r.ChatId)} — {Truncate(r.Summary ?? r.Messages.LastOrDefault()?.Text ?? "", 120)}" +
-                            (r.Status == TriageStatus.Collecting ? " (in arrivo)" : ""))));
+                            (r.Status == TriageStatus.Collecting ? " (in arrivo)" : ""))) + DiscardedFooter(await _store.ReadAsync()));
                     return;
                 case OwnerAction.Help:
                     await Say(HelpText(s));
+                    return;
+                case OwnerAction.Discarded:
+                    await Say(DiscardedText(await _store.ReadAsync()));
+                    return;
+                case OwnerAction.Reopen:
+                    await ReopenAsync(cmd.Code, Say);
                     return;
                 case OwnerAction.Unknown:
                     await Say("Non ho capito cosa fare. " + HelpText(s));
@@ -402,9 +502,9 @@ public sealed partial class TriageService
         {
             var answer = await CompleteAsync(
                 "Sei l'assistente del titolare. Interpreta il suo messaggio e rispondi SOLO con JSON " +
-                "{\"action\": \"issue|reply|ignore|split|list|help|none\", \"code\": numero o null, \"text\": stringa o null}. " +
+                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|none\", \"code\": numero o null, \"text\": stringa o null}. " +
                 "issue: creare una issue di sviluppo (text = repository e note, se indicati); reply: rispondere alla persona " +
-                "(text = il testo esatto da inviarle); ignore: archiviare la richiesta; split: separare gli ultimi messaggi in una nuova richiesta (text = quanti, se indicato); list: elencare le richieste aperte; " +
+                "(text = il testo esatto da inviarle); ignore: archiviare la richiesta; split: separare gli ultimi messaggi in una nuova richiesta (text = quanti, se indicato); list: elencare le richieste aperte; discarded: vedere i messaggi archiviati in automatico; reopen: riaprire una richiesta archiviata; " +
                 "none: non è un comando. code: il numero della richiesta, se si capisce.",
                 $"Richieste aperte:\n{string.Join("\n", open.Select(r => $"#{r.Code} {Phone(r.ChatId)}: {r.Summary ?? r.Messages.LastOrDefault()?.Text}"))}\n\nMessaggio del titolare: {text}",
                 ct);
@@ -418,6 +518,8 @@ public sealed partial class TriageService
                     "issue" => new(OwnerAction.Issue, code, t),
                     "reply" => new(OwnerAction.Reply, code, t),
                     "ignore" => new(OwnerAction.Ignore, code, null),
+                    "discarded" => new(OwnerAction.Discarded, code, null),
+                    "reopen" => new(OwnerAction.Reopen, code, null),
                     "split" => new(OwnerAction.Split, code, t),
                     "list" => new(OwnerAction.List, code, null),
                     "help" => new(OwnerAction.Help, code, null),
@@ -472,6 +574,57 @@ public sealed partial class TriageService
         await say($"✅ {(moved == 1 ? "Spostato 1 messaggio" : $"Spostati {moved} messaggi")} dalla #{request.Code} alla nuova richiesta #{newCode}. Ti mando i riepiloghi aggiornati.");
     }
 
+    private static IEnumerable<TriageRequest> RecentlyDiscarded(TriageState state) =>
+        state.Requests.Where(r => r.Outcome is "auto-noise" or "auto-spam" && r.ClosedAt > DateTimeOffset.Now.AddDays(-7))
+             .OrderByDescending(r => r.Code);
+
+    private static string DiscardedFooter(TriageState state)
+    {
+        var n = RecentlyDiscarded(state).Count();
+        return n == 0 ? string.Empty : $"\n\n🗑️ Archiviati in automatico negli ultimi 7 giorni: {n} (scrivi \"scartate\" per vederli).";
+    }
+
+    public static string DiscardedText(TriageState state)
+    {
+        var list = RecentlyDiscarded(state).Take(15).ToList();
+        if (list.Count == 0) return "Nessun messaggio archiviato in automatico negli ultimi 7 giorni.";
+        return "🗑️ Archiviati in automatico (ultimi 7 giorni):\n" +
+               string.Join("\n", list.Select(r =>
+                   $"#{r.Code} {Phone(r.ChatId)} {(r.Outcome == "auto-spam" ? "[spam]" : "[saluto]")} {r.ClosedAt:dd/MM HH:mm} — " +
+                   Truncate(string.Join(" / ", r.Messages.Select(m => m.Text)), 80))) +
+               "\n\nSe uno andava gestito: #codice riapri";
+    }
+
+    private async Task ReopenAsync(int? code, Func<string, Task> say)
+    {
+        if (code is null)
+        {
+            await say("Quale richiesta riapro? Es. #12 riapri (scrivi \"scartate\" per vedere i codici).");
+            return;
+        }
+        var reopened = await _store.UpdateAsync(state =>
+        {
+            var r = state.Requests.FirstOrDefault(x => x.Code == code);
+            if (r is null || r.Status != TriageStatus.Closed) return r is null ? (bool?)null : false;
+            // Treated as a real request: summarised again at the next check.
+            r.Status = TriageStatus.Collecting;
+            r.Kind = TriageKind.Request;
+            r.Outcome = null;
+            r.ClosedAt = null;
+            r.NotifiedAt = null;
+            r.SummarizedCount = 0;
+            r.NotifyFailures = 0;
+            r.UpdatedAt = DateTimeOffset.Now;
+            return true;
+        });
+        await say(reopened switch
+        {
+            true => $"✅ Richiesta #{code} riaperta: ti mando il riepilogo. La persona non ha ricevuto risposte, scrivile tu con #{code} rispondi: …",
+            false => $"La richiesta #{code} è già aperta.",
+            _ => $"Non trovo la richiesta #{code} (le chiuse si cancellano dopo i giorni di conservazione).",
+        });
+    }
+
     private Task CloseAsync(int code, string outcome, string? issueUrl) =>
         _store.UpdateAsync(state =>
         {
@@ -493,7 +646,9 @@ public sealed partial class TriageService
                "• #12 rispondi: <testo> — lo mando alla persona\n" +
                "• #12 ignora — archivio la richiesta\n" +
                "• #12 dividi [quanti] — sposto gli ultimi messaggi in una nuova richiesta\n" +
-               "• aperte — elenco delle richieste aperte";
+               "• aperte — elenco delle richieste aperte\n" +
+               "• scartate — messaggi archiviati in automatico (saluti, spam)\n" +
+               "• #12 riapri — riapre una richiesta archiviata per errore";
     }
 
     // ------------------------------------------------------------------ helpers

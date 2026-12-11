@@ -17,6 +17,8 @@ public class OwnerCommandParserTests
     [InlineData("#5 dividi 2", OwnerAction.Split, 5, "2")]
     [InlineData("#5 separa gli ultimi 3", OwnerAction.Split, 5, "3")]
     [InlineData("aperte", OwnerAction.List, null, null)]
+    [InlineData("scartate", OwnerAction.Discarded, null, null)]
+    [InlineData("#7 riapri", OwnerAction.Reopen, 7, null)]
     [InlineData("aiuto", OwnerAction.Help, null, null)]
     [InlineData("ok grazie", OwnerAction.Unknown, null, "ok grazie")]
     public void Parses_commands(string text, OwnerAction action, int? code, string? rest)
@@ -86,6 +88,36 @@ public class TriageHelpersTests
     [InlineData("send_message(chatId, text)", "")]
     public void Cleans_acknowledgements(string raw, string expected) =>
         Assert.Equal(expected, TriageService.CleanAck(raw));
+
+    [Fact]
+    public void Stickers_reactions_and_emoji_are_noise_without_asking_the_model()
+    {
+        Assert.Equal(TriageKind.Noise, TriageService.QuickKind([new TriageMessage { Type = "sticker", Text = "[sticker]" }]));
+        Assert.Equal(TriageKind.Noise, TriageService.QuickKind([new TriageMessage { Type = "chat", Text = "👍🙏" }]));
+        Assert.Null(TriageService.QuickKind([new TriageMessage { Type = "chat", Text = "grazie" }]));
+        Assert.Null(TriageService.QuickKind([
+            new TriageMessage { Type = "sticker", Text = "[sticker]" },
+            new TriageMessage { Type = "chat", Text = "mi richiami?" }]));
+    }
+
+    [Fact]
+    public void Lists_only_recent_automatic_archives()
+    {
+        var now = DateTimeOffset.Now;
+        var state = new TriageState { Requests =
+        [
+            new() { Code = 1, ChatId = "391@c.us", Status = TriageStatus.Closed, Outcome = "auto-spam", ClosedAt = now.AddDays(-1),
+                    Messages = [new TriageMessage { Text = "Offerta imperdibile" }] },
+            new() { Code = 2, ChatId = "392@c.us", Status = TriageStatus.Closed, Outcome = "auto-noise", ClosedAt = now.AddDays(-10) },
+            new() { Code = 3, ChatId = "393@c.us", Status = TriageStatus.Closed, Outcome = "ignored", ClosedAt = now },
+        ]};
+        var text = TriageService.DiscardedText(state);
+        Assert.Contains("#1", text);
+        Assert.Contains("[spam]", text);
+        Assert.DoesNotContain("#2", text);
+        Assert.DoesNotContain("#3", text);
+        Assert.Contains("Nessun", TriageService.DiscardedText(new TriageState()));
+    }
 
     [Fact]
     public void Picks_the_latest_open_request_of_the_chat()
