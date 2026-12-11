@@ -83,6 +83,31 @@ public sealed class WhatsAppSender
         _logger.LogInformation("WhatsApp message sent to {ChatId} ({Length} chars)", chatId, text.Length);
         await _audit.LogAsync("agent", "message.out", text, new { chat = chatId }, "sent", Environment.TickCount64 - started);
     }
+
+    /// <summary>Sends an Ogg/Opus voice note (mic bubble). spokenText is what it says, for the audit.</summary>
+    public async Task SendVoiceAsync(string session, string chatId, byte[] ogg, string spokenText, bool dryRun, CancellationToken ct = default)
+    {
+        if (dryRun)
+        {
+            _logger.LogInformation("[DRY RUN] WhatsApp voice to {ChatId}: {Text}", chatId, spokenText);
+            await _audit.LogAsync("agent", "message.out", "🔊 " + spokenText, new { chat = chatId, voice = true, dry_run = true }, "dry_run");
+            return;
+        }
+        var started = Environment.TickCount64;
+        var client = _factory.CreateClient("McpClient_OpenWA");
+        var response = await client.PostAsJsonAsync($"/api/sessions/{Uri.EscapeDataString(session)}/messages/send-audio",
+            new { chatId, base64 = Convert.ToBase64String(ogg), mimetype = "audio/ogg; codecs=opus", ptt = true }, ct);
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(ct);
+            await _audit.LogAsync("agent", "message.out", "🔊 " + spokenText, new { chat = chatId, voice = true, status = (int)response.StatusCode },
+                "error", Environment.TickCount64 - started);
+            throw new InvalidOperationException($"OpenWA send-audio failed ({(int)response.StatusCode}): {body[..Math.Min(body.Length, 200)]}");
+        }
+        _logger.LogInformation("WhatsApp voice note sent to {ChatId} ({Bytes} bytes)", chatId, ogg.Length);
+        await _audit.LogAsync("agent", "message.out", "🔊 " + spokenText, new { chat = chatId, voice = true, bytes = ogg.Length },
+            "sent", Environment.TickCount64 - started);
+    }
 }
 
 /// <summary>Creates GitHub issues with the token stored in github.key.</summary>

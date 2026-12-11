@@ -54,6 +54,7 @@ public static class DependencyInjection
             client.Timeout = TimeSpan.FromSeconds(90); // restarting Tailscale waits for the old process to exit
         });
         services.AddSingleton<WhatsAppSender>();
+        services.AddSingleton<OpenWA.Agent.Infrastructure.Media.MediaService>();
         services.AddSingleton<GitHubIssues>();
         services.AddSingleton<TriageService>();
         services.AddHttpClient("GitHub", client =>

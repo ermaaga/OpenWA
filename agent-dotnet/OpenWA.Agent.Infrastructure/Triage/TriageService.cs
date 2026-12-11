@@ -8,6 +8,7 @@ using OpenWA.Agent.Core;
 using OpenWA.Agent.Infrastructure.Security;
 using OpenWA.Agent.Infrastructure.Audit;
 using OpenWA.Agent.Infrastructure.Commands;
+using OpenWA.Agent.Infrastructure.Media;
 
 namespace OpenWA.Agent.Infrastructure.Triage;
 
@@ -32,13 +33,15 @@ public sealed partial class TriageService
     private readonly OwnerGate _gate;
     private readonly OwnerConsole _console;
     private readonly DashboardClient _dashboard;
+    private readonly MediaService _media;
     private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
     public TriageService(Kernel kernel, TriageStore store, TriageSettingsProvider settings, WhatsAppSender whatsApp,
         GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, OwnerConsole console, DashboardClient dashboard,
-        AuditLog audit, ILogger<TriageService> logger)
+        MediaService media, AuditLog audit, ILogger<TriageService> logger)
     {
+        _media = media;
         _gate = gate;
         _console = console;
         _dashboard = dashboard;
@@ -76,11 +79,38 @@ public sealed partial class TriageService
         await _audit.LogAsync(isOwner ? "owner" : "contact", "message.in", MessageText(payload),
             new { chat = chatId, type = payload.Type, id = payload.Id }, ignored ? "ignored" : null);
 
+        // Voice notes become text first, so every rule below (MFA, commands, triage) applies to them too.
+        var voice = false;
+        if (!ignored && MediaService.IsVoice(payload) && _media.CanTranscribe)
+        {
+            var transcript = await TranscribeAsync(session, chatId, payload, isOwner, ct);
+            if (transcript is null)
+            {
+                if (isOwner && await _gate.AllowAsync(session, chatId, "[vocale]", s, ct))
+                    await _whatsApp.SendAsync(session, chatId, "🎙️ Non sono riuscito a capire il vocale: puoi ripeterlo o scriverlo?", s.DryRun, ct);
+                return;
+            }
+            payload.Body = isOwner ? transcript : "🎙️ " + transcript;
+            voice = true;
+        }
+
         if (isOwner)
         {
+            // A one-time code said aloud can be overheard: only written codes are accepted.
+            if (voice && SpokenCodeRx().IsMatch(payload.Body!))
+            {
+                await _audit.LogAsync("owner", "auth.voice_refused", "Codice MFA detto a voce: non accettato", outcome: "denied");
+                await _whatsApp.SendAsync(session, chatId,
+                    "🔒 Il codice non va detto a voce, qualcuno potrebbe sentirlo: scrivilo, es. auth 123456. Quello che hai detto non lo uso.",
+                    s.DryRun, ct);
+                return;
+            }
             if (await _gate.AllowAsync(session, chatId, MessageText(payload), s, ct))
             {
-                await HandleOwnerAsync(session, chatId, payload, s, ct);
+                if (MediaService.IsImage(payload) && _media.CanSee)
+                    await LookAtImageAsync(session, chatId, payload, s, ct);
+                else
+                    await HandleOwnerAsync(session, chatId, payload, s, voice, ct);
             }
             return;
         }
@@ -384,10 +414,31 @@ public sealed partial class TriageService
 
     // ------------------------------------------------------------------ owner commands
 
-    private async Task HandleOwnerAsync(string session, string ownerChat, WebhookPayload payload, TriageSettings s, CancellationToken ct)
+    private async Task HandleOwnerAsync(string session, string ownerChat, WebhookPayload payload, TriageSettings s, bool voice,
+        CancellationToken ct)
     {
         var text = MessageText(payload);
-        async Task Say(string message) => await _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
+
+        // Asked by voice, answered by voice, unless the answer is long or structured (logs, lists): that stays text.
+        async Task Say(string message)
+        {
+            if (voice && _media.ShouldSpeak(message))
+            {
+                try
+                {
+                    if (await _media.SpeakAsync(message, ct) is { } ogg)
+                    {
+                        await _whatsApp.SendVoiceAsync(session, ownerChat, ogg, message, s.DryRun, ct);
+                        return;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning("Voice answer failed, sending text: {Error}", ex.Message);
+                }
+            }
+            await _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
+        }
 
         // 1-2: answer to a pending confirmation, or a fixed phone command written in full
         if (await _console.TryHandleAsync(text, Say, ct)) return;
@@ -750,6 +801,62 @@ public sealed partial class TriageService
 
     private static string FormatMessages(TriageRequest r) =>
         string.Join("\n", r.Messages.Select(m => $"[{m.At:dd/MM HH:mm}] {m.Text}"));
+
+    /// <summary>"auth 123456", "codice 123 456", or a bare 6-digit code, as whisper writes them.</summary>
+    [GeneratedRegex(@"\b(?:auth|mfa|codice|otp)\b|\b\d{3}[\s.-]?\d{3}\b", RegexOptions.IgnoreCase)]
+    private static partial Regex SpokenCodeRx();
+
+    private async Task<string?> TranscribeAsync(string session, string chatId, WebhookPayload payload, bool isOwner, CancellationToken ct)
+    {
+        var started = Environment.TickCount64;
+        try
+        {
+            var audio = await _media.FetchAsync(session, chatId, payload, ct);
+            if (audio is null)
+            {
+                await _audit.LogAsync("agent", "media.transcribe", "Vocale non disponibile (troppo grande o non scaricabile)",
+                    new { id = payload.Id, size = payload.Media?.SizeBytes }, "error");
+                return null;
+            }
+            var text = await _media.TranscribeAsync(audio, ct);
+            await _audit.LogAsync("agent", "media.transcribe", text ?? "(nessun parlato riconosciuto)",
+                new { id = payload.Id, bytes = audio.Length, owner = isOwner }, text is null ? "empty" : "ok", Environment.TickCount64 - started);
+            return text;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            _logger.LogWarning("Voice note transcription failed: {Error}", ex.Message);
+            await _audit.LogAsync("agent", "media.transcribe", $"Trascrizione non riuscita: {ex.Message}", new { id = payload.Id },
+                "error", Environment.TickCount64 - started);
+            return null;
+        }
+    }
+
+    /// <summary>The owner sent a photo: the vision model answers the caption (or describes it). Nothing is executed.</summary>
+    private async Task LookAtImageAsync(string session, string ownerChat, WebhookPayload payload, TriageSettings s, CancellationToken ct)
+    {
+        var started = Environment.TickCount64;
+        var question = (payload.Caption ?? payload.Body ?? string.Empty).Trim();
+        string answer;
+        try
+        {
+            var image = await _media.FetchAsync(session, ownerChat, payload, ct);
+            var mime = payload.Media?.Mimetype ?? "image/jpeg";
+            answer = image is null
+                ? "🖼️ Non riesco a scaricare l'immagine (troppo grande o non disponibile)."
+                : await _media.LookAsync(image, mime, question.Length == 0 ? null : question, ct) ?? "🖼️ Non sono riuscito a capire l'immagine.";
+            await _audit.LogAsync("agent", "media.vision", Truncate(answer, 300),
+                new { id = payload.Id, question, bytes = image?.Length, mime }, image is null ? "error" : "ok", Environment.TickCount64 - started);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            _logger.LogWarning("Image analysis failed: {Error}", ex.Message);
+            await _audit.LogAsync("agent", "media.vision", $"Analisi immagine non riuscita: {ex.Message}", new { id = payload.Id },
+                "error", Environment.TickCount64 - started);
+            answer = "⚠️ Non riesco ad analizzare l'immagine in questo momento, riprova tra poco.";
+        }
+        await _whatsApp.SendAsync(session, ownerChat, answer, s.DryRun, ct);
+    }
 
     public static string MessageText(WebhookPayload p)
     {

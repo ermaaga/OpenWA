@@ -69,6 +69,28 @@ public class WebhookPayload
 
     [JsonPropertyName("quotedMessage")]
     public WebhookQuotedMessage? QuotedMessage { get; set; }
+
+    [JsonPropertyName("media")]
+    public WebhookMedia? Media { get; set; }
+}
+
+/// <summary>Media of a message: inline base64 up to the webhook cap, otherwise only declared (omitted).</summary>
+public class WebhookMedia
+{
+    [JsonPropertyName("mimetype")]
+    public string? Mimetype { get; set; }
+
+    [JsonPropertyName("filename")]
+    public string? Filename { get; set; }
+
+    [JsonPropertyName("data")]
+    public string? Data { get; set; }
+
+    [JsonPropertyName("omitted")]
+    public bool? Omitted { get; set; }
+
+    [JsonPropertyName("sizeBytes")]
+    public long? SizeBytes { get; set; }
 }
 
 public class WebhookQuotedMessage
