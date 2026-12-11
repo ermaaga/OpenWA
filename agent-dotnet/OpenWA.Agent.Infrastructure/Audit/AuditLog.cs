@@ -144,6 +144,27 @@ public sealed partial class AuditLog
         }
     }
 
+    /// <summary>The latest events, newest first, for the owner's "audit" command (read-only).</summary>
+    public async Task<IReadOnlyList<(string Ts, string Actor, string Type, string? Outcome, string Summary)>> RecentAsync(int count)
+    {
+        var rows = new List<(string, string, string, string?, string)>();
+        if (!Enabled || !File.Exists(_path)) return rows;
+        await using var con = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = _path, Mode = SqliteOpenMode.ReadOnly, DefaultTimeout = 10, Pooling = false,
+        }.ToString());
+        await con.OpenAsync();
+        await using var cmd = con.CreateCommand();
+        cmd.CommandText = "SELECT ts, actor, type, outcome, summary FROM events ORDER BY id DESC LIMIT $n";
+        cmd.Parameters.AddWithValue("$n", count);
+        await using var r = await cmd.ExecuteReaderAsync();
+        while (await r.ReadAsync())
+        {
+            rows.Add((r.GetString(0), r.GetString(1), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3), r.GetString(4)));
+        }
+        return rows;
+    }
+
     public static string Hash(string prev, string ts, string? cid, string actor, string type, string summary,
         string? payload, string? outcome, long? durationMs)
     {

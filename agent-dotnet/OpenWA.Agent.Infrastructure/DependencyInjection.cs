@@ -1,3 +1,4 @@
+using OpenWA.Agent.Infrastructure.Commands;
 using OpenWA.Agent.Infrastructure.Audit;
 using OpenWA.Agent.Infrastructure.Security;
 using Microsoft.Extensions.Configuration;
@@ -43,6 +44,15 @@ public static class DependencyInjection
         services.AddSingleton<AuditLog>();
         services.AddSingleton<OwnerAuthService>();
         services.AddSingleton<OwnerGate>();
+        // Fixed commands on the phone, through the dashboard API
+        services.AddSingleton<DashboardClient>();
+        services.AddSingleton<OwnerConsole>();
+        services.AddHttpClient(DashboardClient.HttpClientName, client =>
+        {
+            client.BaseAddress = new Uri(options.DashboardUrl);
+            client.DefaultRequestHeaders.Add("X-Dash", "1");
+            client.Timeout = TimeSpan.FromSeconds(30);
+        });
         services.AddSingleton<WhatsAppSender>();
         services.AddSingleton<GitHubIssues>();
         services.AddSingleton<TriageService>();

@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using OpenWA.Agent.Infrastructure.Commands;
 
 namespace OpenWA.Agent.Infrastructure.Triage;
 
@@ -17,11 +18,16 @@ public enum OwnerAction
     Discarded,
     /// <summary>Reopen a closed request (e.g. one archived automatically by mistake).</summary>
     Reopen,
+    /// <summary>A fixed command on the phone (see <see cref="OwnerCommand.System"/>), picked by the model.</summary>
+    System,
+    /// <summary>A free request that needs reasoning: it goes to Claude.</summary>
+    Claude,
 }
 
 /// <param name="Code">Request code (#12) written in the message or found in the quoted summary.</param>
 /// <param name="Text">Issue: words after the keyword (may start with a repository name). Reply: the text to send.</param>
-public sealed record OwnerCommand(OwnerAction Action, int? Code, string? Text);
+/// <param name="System">For <see cref="OwnerAction.System"/>: the command, already checked against the fixed list.</param>
+public sealed record OwnerCommand(OwnerAction Action, int? Code, string? Text, SystemCommand? System = null);
 
 /// <summary>Recognises the owner's short commands, e.g. "#12 issue", "#12 rispondi: ok", "#12 ignora".</summary>
 public static partial class OwnerCommandParser

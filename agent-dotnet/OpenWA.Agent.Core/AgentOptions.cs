@@ -18,5 +18,7 @@ public class AgentOptions
     public string WebhookSecretFile { get; set; } = "webhook.secret";
     /// <summary>SQLite audit database shared with the dashboard. Empty = audit disabled.</summary>
     public string AuditDb { get; set; } = string.Empty;
+    /// <summary>The phone's dashboard: status, logs and start/stop/restart of the services.</summary>
+    public string DashboardUrl { get; set; } = "http://127.0.0.1:8000";
     public string LlmEndpoint { get; set; } = "https://integrate.api.nvidia.com/v1"; // For NVIDIA or OpenAI compatible
 }

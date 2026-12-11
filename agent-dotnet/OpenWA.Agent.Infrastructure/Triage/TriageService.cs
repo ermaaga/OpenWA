@@ -7,6 +7,7 @@ using Microsoft.SemanticKernel.ChatCompletion;
 using OpenWA.Agent.Core;
 using OpenWA.Agent.Infrastructure.Security;
 using OpenWA.Agent.Infrastructure.Audit;
+using OpenWA.Agent.Infrastructure.Commands;
 
 namespace OpenWA.Agent.Infrastructure.Triage;
 
@@ -29,13 +30,18 @@ public sealed partial class TriageService
     private readonly GitHubIssues _gitHub;
     private readonly SystemPromptProvider _prompts;
     private readonly OwnerGate _gate;
+    private readonly OwnerConsole _console;
+    private readonly DashboardClient _dashboard;
     private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
     public TriageService(Kernel kernel, TriageStore store, TriageSettingsProvider settings, WhatsAppSender whatsApp,
-        GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, AuditLog audit, ILogger<TriageService> logger)
+        GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, OwnerConsole console, DashboardClient dashboard,
+        AuditLog audit, ILogger<TriageService> logger)
     {
         _gate = gate;
+        _console = console;
+        _dashboard = dashboard;
         _audit = audit;
         _kernel = kernel;
         _store = store;
@@ -381,6 +387,12 @@ public sealed partial class TriageService
     private async Task HandleOwnerAsync(string session, string ownerChat, WebhookPayload payload, TriageSettings s, CancellationToken ct)
     {
         var text = MessageText(payload);
+        async Task Say(string message) => await _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
+
+        // 1-2: answer to a pending confirmation, or a fixed phone command written in full
+        if (await _console.TryHandleAsync(text, Say, ct)) return;
+
+        // 3: triage commands written in full; 4: otherwise the model picks from the allowed actions
         var cmd = OwnerCommandParser.Parse(text, payload.QuotedMessage?.Body);
         var open = (await _store.ReadAsync()).Requests.Where(r => r.Status != TriageStatus.Closed).OrderBy(r => r.Code).ToList();
         _logger.LogInformation("Triage: owner command {Action} (code {Code})", cmd.Action, cmd.Code);
@@ -388,9 +400,15 @@ public sealed partial class TriageService
         if (cmd.Action == OwnerAction.Unknown)
         {
             cmd = await InterpretAsync(cmd, text, open, ct);
+            await _audit.LogAsync("agent", "route.decision", $"Interpretato dal modello: {cmd.Action}",
+                new { source = "llm", action = cmd.Action.ToString(), code = cmd.Code, system = cmd.System?.ToString() },
+                cmd.Action == OwnerAction.Unknown ? "none" : "ok");
         }
-
-        async Task Say(string message) => await _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
+        else
+        {
+            await _audit.LogAsync("agent", "route.decision", $"Comando smistamento: {cmd.Action}",
+                new { source = "regex", action = cmd.Action.ToString(), code = cmd.Code }, "ok");
+        }
 
         try
         {
@@ -404,7 +422,13 @@ public sealed partial class TriageService
                             (r.Status == TriageStatus.Collecting ? " (in arrivo)" : ""))) + DiscardedFooter(await _store.ReadAsync()));
                     return;
                 case OwnerAction.Help:
-                    await Say(HelpText(s));
+                    await Say(HelpText(s) + "\n\n" + OwnerConsole.HelpText);
+                    return;
+                case OwnerAction.System:
+                    await _console.RunAsync(cmd.System!, "llm", Say, ct);
+                    return;
+                case OwnerAction.Claude:
+                    await Say("🧠 Questa richiesta andrà a Claude, che collego nella prossima fase: per ora non posso eseguirla.");
                     return;
                 case OwnerAction.Discarded:
                     await Say(DiscardedText(await _store.ReadAsync()));
@@ -413,7 +437,7 @@ public sealed partial class TriageService
                     await ReopenAsync(cmd.Code, Say);
                     return;
                 case OwnerAction.Unknown:
-                    await Say("Non ho capito cosa fare. " + HelpText(s));
+                    await Say("Non ho capito cosa fare. " + HelpText(s) + "\n\n" + OwnerConsole.HelpText);
                     return;
             }
 
@@ -515,9 +539,16 @@ public sealed partial class TriageService
     {
         try
         {
+            IReadOnlyList<string> services;
+            try { services = await _dashboard.ServiceNamesAsync(ct); }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { services = []; }
             var answer = await CompleteAsync(
                 "Sei l'assistente del titolare. Interpreta il suo messaggio e rispondi SOLO con JSON " +
-                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|none\", \"code\": numero o null, \"text\": stringa o null}. " +
+                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|system|claude|none\", \"code\": numero o null, \"text\": stringa o null, " +
+                "\"command\": \"status|phone|log|audit|start|stop|restart\" o null, \"service\": stringa o null, \"lines\": numero o null}. " +
+                $"system: un comando sul telefono-server. command status = stato dei servizi; phone = batteria, temperatura, memoria; log = ultime righe del log di un servizio; " +
+                $"audit = ultimi eventi registrati; start/stop/restart = avviare/fermare/riavviare un servizio. service: uno di [{string.Join(", ", services)}]. " +
+                "claude: una richiesta libera che richiede ragionamento, ricerche, codice o lavori complessi, non coperta dagli altri comandi. " +
                 "issue: creare una issue di sviluppo (text = repository e note, se indicati); reply: rispondere alla persona " +
                 "(text = il testo esatto da inviarle); ignore: archiviare la richiesta; split: separare gli ultimi messaggi in una nuova richiesta (text = quanti, se indicato); list: elencare le richieste aperte; discarded: vedere i messaggi archiviati in automatico; reopen: riaprire una richiesta archiviata; " +
                 "none: non è un comando. code: il numero della richiesta, se si capisce.",
@@ -538,6 +569,13 @@ public sealed partial class TriageService
                     "split" => new(OwnerAction.Split, code, t),
                     "list" => new(OwnerAction.List, code, null),
                     "help" => new(OwnerAction.Help, code, null),
+                    "claude" => new(OwnerAction.Claude, code, text),
+                    "system" when SystemCommandParser.Validate(
+                            json.TryGetProperty("command", out var cm) && cm.ValueKind == JsonValueKind.String ? cm.GetString() : null,
+                            json.TryGetProperty("service", out var sv) && sv.ValueKind == JsonValueKind.String ? sv.GetString() : null,
+                            json.TryGetProperty("lines", out var ln) && ln.ValueKind == JsonValueKind.Number ? ln.GetInt32() : null,
+                            services) is { } sys
+                        => new(OwnerAction.System, code, null, sys),
                     _ => cmd,
                 };
             }
