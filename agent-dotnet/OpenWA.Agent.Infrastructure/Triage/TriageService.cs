@@ -9,6 +9,7 @@ using OpenWA.Agent.Infrastructure.Security;
 using OpenWA.Agent.Infrastructure.Audit;
 using OpenWA.Agent.Infrastructure.Commands;
 using OpenWA.Agent.Infrastructure.Media;
+using OpenWA.Agent.Infrastructure.Reminders;
 
 namespace OpenWA.Agent.Infrastructure.Triage;
 
@@ -34,13 +35,15 @@ public sealed partial class TriageService
     private readonly OwnerConsole _console;
     private readonly DashboardClient _dashboard;
     private readonly MediaService _media;
+    private readonly ReminderService _reminders;
     private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
     public TriageService(Kernel kernel, TriageStore store, TriageSettingsProvider settings, WhatsAppSender whatsApp,
         GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, OwnerConsole console, DashboardClient dashboard,
-        MediaService media, AuditLog audit, ILogger<TriageService> logger)
+        MediaService media, ReminderService reminders, AuditLog audit, ILogger<TriageService> logger)
     {
+        _reminders = reminders;
         _media = media;
         _gate = gate;
         _console = console;
@@ -54,6 +57,8 @@ public sealed partial class TriageService
         _prompts = prompts;
         _logger = logger;
     }
+
+    public bool IsOwnerChat(string chatId) => OwnerCommandParser.IsOwner(chatId, _settings.Get().Owner);
 
     public bool IsEnabled
     {
@@ -449,6 +454,8 @@ public sealed partial class TriageService
 
         // 1-2: answer to a pending confirmation, or a fixed phone command written in full
         if (await _console.TryHandleAsync(text, Say, ct)) return;
+        // reminders: list, cancel, snooze, or a request whose time is written in a common way
+        if (await _reminders.TryHandleAsync(session, ownerChat, text, voice, Say)) return;
 
         // 3: triage commands written in full; 4: otherwise the model picks from the allowed actions
         var cmd = OwnerCommandParser.Parse(text, payload.QuotedMessage?.Body);
@@ -480,7 +487,13 @@ public sealed partial class TriageService
                             (r.Status == TriageStatus.Collecting ? " (in arrivo)" : ""))) + DiscardedFooter(await _store.ReadAsync()));
                     return;
                 case OwnerAction.Help:
-                    await Say(HelpText(s) + "\n\n" + OwnerConsole.HelpText);
+                    await Say(HelpText(s) + "\n\n" + OwnerConsole.HelpText + "\n\n" + ReminderService.HelpText);
+                    return;
+                case OwnerAction.Remind when cmd.Reminder is { } reminder:
+                    await _reminders.CreateAsync(session, ownerChat, reminder, voice, "llm", Say);
+                    return;
+                case OwnerAction.Remind:
+                    await Say("⏰ Non ho capito quando ricordartelo. Prova così: «ricordami domani alle 9 di …» o «tra 30 minuti …».");
                     return;
                 case OwnerAction.System:
                     await _console.RunAsync(cmd.System!, "llm", Say, ct);
@@ -602,11 +615,15 @@ public sealed partial class TriageService
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { services = []; }
             var answer = await CompleteAsync(
                 "Sei l'assistente del titolare. Interpreta il suo messaggio e rispondi SOLO con JSON " +
-                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|system|claude|none\", \"code\": numero o null, \"text\": stringa o null, " +
-                "\"command\": \"status|phone|log|audit|start|stop|restart\" o null, \"service\": stringa o null, \"lines\": numero o null}. " +
+                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|system|claude|remind|none\", \"code\": numero o null, \"text\": stringa o null, " +
+                "\"command\": \"status|phone|log|audit|start|stop|restart\" o null, \"service\": stringa o null, \"lines\": numero o null, " +
+                "\"when\": stringa o null, \"repeat\": stringa o null}. " +
                 $"system: un comando sul telefono-server. command status = stato dei servizi; phone = batteria, temperatura, memoria; log = ultime righe del log di un servizio; " +
                 $"audit = ultimi eventi registrati; start/stop/restart = avviare/fermare/riavviare un servizio. service: uno di [{string.Join(", ", services)}]. " +
                 "claude: una richiesta libera che richiede ragionamento, ricerche, codice o lavori complessi, non coperta dagli altri comandi. " +
+                $"remind: il titolare vuole un promemoria; adesso è {ReminderParser.NowForModel(DateTimeOffset.UtcNow)} (ora di Roma): " +
+                "metti in \"when\" la data e ora locale \"YYYY-MM-DDTHH:MM\", in \"repeat\" null, \"daily\" o \"weekly:N\" (N: 0 domenica … 6 sabato), " +
+                "in \"text\" cosa ricordare, breve. " +
                 "issue: creare una issue di sviluppo (text = repository e note, se indicati); reply: rispondere alla persona " +
                 "(text = il testo esatto da inviarle); ignore: archiviare la richiesta; split: separare gli ultimi messaggi in una nuova richiesta (text = quanti, se indicato); list: elencare le richieste aperte; discarded: vedere i messaggi archiviati in automatico; reopen: riaprire una richiesta archiviata; " +
                 "none: non è un comando. code: il numero della richiesta, se si capisce.",
@@ -628,6 +645,10 @@ public sealed partial class TriageService
                     "list" => new(OwnerAction.List, code, null),
                     "help" => new(OwnerAction.Help, code, null),
                     "claude" => new(OwnerAction.Claude, code, text),
+                    "remind" => new(OwnerAction.Remind, code, t, Reminder: ReminderParser.FromModel(t,
+                        json.TryGetProperty("when", out var wh) && wh.ValueKind == JsonValueKind.String ? wh.GetString() : null,
+                        json.TryGetProperty("repeat", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString() : null,
+                        DateTimeOffset.UtcNow)),
                     "system" when SystemCommandParser.Validate(
                             json.TryGetProperty("command", out var cm) && cm.ValueKind == JsonValueKind.String ? cm.GetString() : null,
                             json.TryGetProperty("service", out var sv) && sv.ValueKind == JsonValueKind.String ? sv.GetString() : null,

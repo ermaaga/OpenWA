@@ -20,6 +20,8 @@ public class AgentOptions
     public string AuditDb { get; set; } = string.Empty;
     /// <summary>The phone's dashboard: status, logs and start/stop/restart of the services.</summary>
     public string DashboardUrl { get; set; } = "http://127.0.0.1:8000";
+    /// <summary>The agent's working data (inbox, reminders), separate from the audit.</summary>
+    public string AgentDb { get; set; } = "agent.db";
     /// <summary>Voice notes and images. Empty paths switch the feature off.</summary>
     public MediaOptions Media { get; set; } = new();
     public string LlmEndpoint { get; set; } = "https://integrate.api.nvidia.com/v1"; // For NVIDIA or OpenAI compatible

@@ -8,12 +8,14 @@ using OpenWA.Agent.Infrastructure;
 using OpenWA.Agent.Infrastructure.Triage;
 using OpenWA.Agent.Infrastructure.Audit;
 using OpenWA.Agent.Infrastructure.Security;
+using OpenWA.Agent.Infrastructure.Storage;
 using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddAgentInfrastructure(builder.Configuration);
 builder.Services.AddHostedService<TriageWorker>();
+builder.Services.AddHostedService<InboxWorker>();
 
 var app = builder.Build();
 
@@ -22,7 +24,7 @@ app.MapGet("/", () => Results.Ok(new { status = "ok", model = builder.Configurat
 var unsignedWarned = false;
 
 app.MapPost("/webhook", async (HttpRequest request, IAgentOrchestrator orchestrator, TriageService triage, AuditLog audit,
-    IOptions<AgentOptions> options, ILogger<Program> logger) =>
+    AgentDb db, InboxSignal inbox, IOptions<AgentOptions> options, ILogger<Program> logger) =>
 {
     using var buffer = new MemoryStream();
     await request.Body.CopyToAsync(buffer);
@@ -83,17 +85,24 @@ app.MapPost("/webhook", async (HttpRequest request, IAgentOrchestrator orchestra
          return Results.Json(new { status = "error", message = "Missing sender_chat_id" }, statusCode: 400);
     }
     
-    // Triage workflow: store, acknowledge and summarise for the owner instead of replying directly
+    // Triage workflow: the message is stored in the inbox before answering OpenWA, then handled by
+    // InboxWorker. If the agent restarts meanwhile, it is taken up again; an OpenWA retry is a duplicate.
     if (triage.IsEnabled)
     {
-        _ = Task.Run(async () => {
-            try {
-                await triage.HandleIncomingAsync(session, payload!);
-            } catch (Exception ex) {
-                logger.LogError(ex, "Error in triage workflow");
-            }
-        });
-        return Results.Ok(new { status = "triage" });
+        try
+        {
+            var stored = db.Enqueue(session, payload!.ChatId ?? payload.From ?? chatId, payload.Id, triage.IsOwnerChat(payload.ChatId ?? payload.From ?? chatId),
+                JsonSerializer.Serialize(payload, JsonSerializerOptions.Web));
+            if (!stored) return Results.Ok(new { status = "duplicate" });
+            inbox.Notify();
+            return Results.Ok(new { status = "queued" });
+        }
+        catch (Exception ex)
+        {
+            // Not stored: answering with an error lets OpenWA retry the delivery.
+            logger.LogError(ex, "Inbox: message not stored");
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     // Background execution to avoid webhook timeout

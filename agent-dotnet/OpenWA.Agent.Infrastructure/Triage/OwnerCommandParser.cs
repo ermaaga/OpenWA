@@ -22,12 +22,16 @@ public enum OwnerAction
     System,
     /// <summary>A free request that needs reasoning: it goes to Claude.</summary>
     Claude,
+    /// <summary>A reminder the regex parser did not understand; the model's date is in <see cref="OwnerCommand.Reminder"/>.</summary>
+    Remind,
 }
 
 /// <param name="Code">Request code (#12) written in the message or found in the quoted summary.</param>
 /// <param name="Text">Issue: words after the keyword (may start with a repository name). Reply: the text to send.</param>
 /// <param name="System">For <see cref="OwnerAction.System"/>: the command, already checked against the fixed list.</param>
-public sealed record OwnerCommand(OwnerAction Action, int? Code, string? Text, SystemCommand? System = null);
+/// <param name="Reminder">For <see cref="OwnerAction.Remind"/>: the reminder, already checked (null if the date was not valid).</param>
+public sealed record OwnerCommand(OwnerAction Action, int? Code, string? Text, SystemCommand? System = null,
+    OpenWA.Agent.Infrastructure.Reminders.ReminderRequest? Reminder = null);
 
 /// <summary>Recognises the owner's short commands, e.g. "#12 issue", "#12 rispondi: ok", "#12 ignora".</summary>
 public static partial class OwnerCommandParser

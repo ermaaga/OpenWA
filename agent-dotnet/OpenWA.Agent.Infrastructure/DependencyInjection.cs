@@ -55,6 +55,10 @@ public static class DependencyInjection
         });
         services.AddSingleton<WhatsAppSender>();
         services.AddSingleton<OpenWA.Agent.Infrastructure.Media.MediaService>();
+        // Inbox (no message lost on restart) and reminders, in agent.db
+        services.AddSingleton<OpenWA.Agent.Infrastructure.Storage.AgentDb>();
+        services.AddSingleton<OpenWA.Agent.Infrastructure.Storage.InboxSignal>();
+        services.AddSingleton<OpenWA.Agent.Infrastructure.Reminders.ReminderService>();
         services.AddSingleton<GitHubIssues>();
         services.AddSingleton<TriageService>();
         services.AddHttpClient("GitHub", client =>
