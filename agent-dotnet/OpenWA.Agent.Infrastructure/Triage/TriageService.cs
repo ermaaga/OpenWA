@@ -616,10 +616,10 @@ public sealed partial class TriageService
             var answer = await CompleteAsync(
                 "Sei l'assistente del titolare. Interpreta il suo messaggio e rispondi SOLO con JSON " +
                 "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|system|claude|remind|none\", \"code\": numero o null, \"text\": stringa o null, " +
-                "\"command\": \"status|phone|log|audit|start|stop|restart\" o null, \"service\": stringa o null, \"lines\": numero o null, " +
+                "\"command\": \"status|phone|log|audit|start|stop|restart|space|cleanup\" o null, \"service\": stringa o null, \"lines\": numero o null, " +
                 "\"when\": stringa o null, \"repeat\": stringa o null}. " +
                 $"system: un comando sul telefono-server. command status = stato dei servizi; phone = batteria, temperatura, memoria; log = ultime righe del log di un servizio; " +
-                $"audit = ultimi eventi registrati; start/stop/restart = avviare/fermare/riavviare un servizio. service: uno di [{string.Join(", ", services)}]. " +
+                $"audit = ultimi eventi registrati; start/stop/restart = avviare/fermare/riavviare un servizio; space = spazio libero sul telefono; cleanup = cancellare i backup vecchi. service: uno di [{string.Join(", ", services)}]. " +
                 "claude: una richiesta libera che richiede ragionamento, ricerche, codice o lavori complessi, non coperta dagli altri comandi. " +
                 $"remind: il titolare vuole un promemoria; adesso è {ReminderParser.NowForModel(DateTimeOffset.UtcNow)} (ora di Roma): " +
                 "metti in \"when\" la data e ora locale \"YYYY-MM-DDTHH:MM\", in \"repeat\" null, \"daily\" o \"weekly:N\" (N: 0 domenica … 6 sabato), " +

@@ -15,6 +15,10 @@ public enum SystemVerb
     Start,
     Stop,
     Restart,
+    /// <summary>Free space on the phone and what a backup cleanup would free.</summary>
+    Space,
+    /// <summary>Deletes the old backups (the dashboard keeps the newest of each kind).</summary>
+    Cleanup,
 }
 
 /// <summary>A command on the phone itself, from a fixed list: the model can pick one but never invent one.</summary>
@@ -26,7 +30,7 @@ public sealed record SystemCommand(SystemVerb Verb, string? Service = null, int?
     public const int MaxAuditEvents = 30;
 
     /// <summary>Start, stop and restart change something: they need the owner's "sì".</summary>
-    public bool NeedsConfirmation => Verb is SystemVerb.Start or SystemVerb.Stop or SystemVerb.Restart;
+    public bool NeedsConfirmation => Verb is SystemVerb.Start or SystemVerb.Stop or SystemVerb.Restart or SystemVerb.Cleanup;
 
     public bool NeedsService => Verb is SystemVerb.Log or SystemVerb.Start or SystemVerb.Stop or SystemVerb.Restart;
 }
@@ -51,6 +55,12 @@ public static partial class SystemCommandParser
     [GeneratedRegex(@"^\s*(?:telefono|batteria|stato\s+telefono)\s*\??\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex PhoneRx();
 
+    [GeneratedRegex(@"^\s*(?:spazio|memoria|spazio\s+(?:libero|disco)|quanto\s+spazio(?:\s+(?:c'è|ho|resta))?|disco)\s*\??\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex SpaceRx();
+
+    [GeneratedRegex(@"^\s*(?:pulisci|cancella|elimina|togli)\s+(?:i\s+)?backup(?:\s+vecchi)?\s*[.!]?\s*$|^\s*(?:pulizia\s+backup|libera\s+spazio)\s*[.!]?\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex CleanupRx();
+
     [GeneratedRegex(@"^\s*(?:log|logs)\s+(?:di\s+|del\s+|dello\s+)?([\w.-]+)(?:\s+(\d{1,3}))?\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex LogRx();
 
@@ -65,6 +75,8 @@ public static partial class SystemCommandParser
     {
         if (StatusRx().IsMatch(text)) return new(SystemVerb.Status);
         if (PhoneRx().IsMatch(text)) return new(SystemVerb.Phone);
+        if (SpaceRx().IsMatch(text)) return new(SystemVerb.Space);
+        if (CleanupRx().IsMatch(text)) return new(SystemVerb.Cleanup);
         if (AuditRx().Match(text) is { Success: true } a)
             return new(SystemVerb.Audit, Lines: ClampEvents(a.Groups[1].Success ? int.Parse(a.Groups[1].Value) : null));
         if (LogRx().Match(text) is { Success: true } l && ResolveService(l.Groups[1].Value, services) is { } logService)
@@ -104,6 +116,8 @@ public static partial class SystemCommandParser
             "start" or "avvia" => SystemVerb.Start,
             "stop" or "ferma" => SystemVerb.Stop,
             "restart" or "riavvia" => SystemVerb.Restart,
+            "space" or "spazio" => SystemVerb.Space,
+            "cleanup" or "pulisci" => SystemVerb.Cleanup,
             _ => null,
         };
         if (v is null) return null;

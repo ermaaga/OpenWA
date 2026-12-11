@@ -107,6 +107,7 @@ public sealed partial class OwnerConsole
                 SystemVerb.Phone => await PhoneTextAsync(ct),
                 SystemVerb.Log => await LogTextAsync(cmd, ct),
                 SystemVerb.Audit => await AuditTextAsync(cmd),
+                SystemVerb.Space => await SpaceTextAsync(ct),
                 _ => "Comando non gestito.",
             };
             await _audit.LogAsync("agent", "command.run", $"{cmd.Verb}{(cmd.Service is null ? "" : " " + cmd.Service)}",
@@ -124,6 +125,11 @@ public sealed partial class OwnerConsole
 
     private async Task AskConfirmationAsync(SystemCommand cmd, Func<string, Task> say, CancellationToken ct)
     {
+        if (cmd.Verb == SystemVerb.Cleanup)
+        {
+            await AskCleanupAsync(cmd, say, ct);
+            return;
+        }
         var (services, _) = await _dashboard.StatusAsync(ct);
         var s = services.FirstOrDefault(x => x.Name.Equals(cmd.Service, StringComparison.OrdinalIgnoreCase));
         if (s is null || s.Protect == "self")
@@ -152,8 +158,69 @@ public sealed partial class OwnerConsole
         await say($"Vuoi {Verb(cmd.Verb)} {s.Label}?{warning}\nRispondi «sì» entro 2 minuti, «no» per annullare.");
     }
 
+    private async Task AskCleanupAsync(SystemCommand cmd, Func<string, Task> say, CancellationToken ct)
+    {
+        var info = await _dashboard.StorageAsync(ct);
+        if (info.Plan.Count == 0)
+        {
+            await say($"🧹 Non ci sono backup vecchi da cancellare. Spazio libero: {Size(info.Free)}.");
+            return;
+        }
+        var expires = _clock.GetUtcNow() + ConfirmWindow;
+        lock (_gate) _pending = new Pending(cmd, "i backup vecchi", expires);
+        await _audit.LogAsync("agent", "confirm.request", $"pulire i backup vecchi ({Size(info.PlanTotal)})",
+            new { verb = cmd.Verb.ToString(), items = info.Plan.Count, bytes = info.PlanTotal, expires_at = OwnerGate.Iso(expires) });
+        var sb = new StringBuilder($"🧹 Posso cancellare {info.Plan.Count} backup vecchi e liberare {Size(info.PlanTotal)}:\n");
+        foreach (var g in info.Plan.GroupBy(i => i.Reason))
+            sb.Append($"• {g.Count()} × {g.Key} ({Size(g.Sum(i => i.Size))})\n");
+        sb.Append("Tengo sempre la copia più recente di ognuno.\nRispondi «sì» entro 2 minuti, «no» per annullare.");
+        await say(sb.ToString());
+    }
+
+    private async Task ExecuteCleanupAsync(Func<string, Task> say, CancellationToken ct)
+    {
+        var started = Environment.TickCount64;
+        try
+        {
+            var r = await _dashboard.CleanupAsync(ct);
+            await _audit.LogAsync("agent", "command.run", $"pulizia backup: liberati {Size(r.Freed)}, {r.Deleted} elementi",
+                new { verb = "cleanup", freed = r.Freed, deleted = r.Deleted, errors = r.Errors }, r.Errors.Count == 0 ? "ok" : "error",
+                Environment.TickCount64 - started);
+            await say($"✅ Liberati {Size(r.Freed)} ({r.Deleted} elementi). Spazio libero ora: {Size(r.Free)}." +
+                (r.Errors.Count == 0 ? "" : $"\n⚠️ {r.Errors.Count} non cancellati: {string.Join("; ", r.Errors.Take(3))}"));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            await _audit.LogAsync("agent", "command.run", $"pulizia backup non riuscita: {ex.Message}", new { verb = "cleanup" }, "error",
+                Environment.TickCount64 - started);
+            await say("❌ La dashboard non ha risposto: pulizia non fatta.");
+        }
+    }
+
+    private async Task<string> SpaceTextAsync(CancellationToken ct)
+    {
+        var i = await _dashboard.StorageAsync(ct);
+        var text = $"💾 Spazio libero {Size(i.Free)} su {Size(i.Total)} ({i.UsedPct:0}% occupato).\nI backup occupano {Size(i.Backups)}.";
+        return text + (i.PlanTotal > 0
+            ? $"\nCancellando quelli vecchi liberi {Size(i.PlanTotal)}: scrivi «pulisci backup»."
+            : "\nNon ci sono backup vecchi da cancellare.");
+    }
+
+    /// <summary>"65,2 GB": Italian decimal comma whatever the system culture (the phone runs invariant).</summary>
+    public static string Size(long bytes) => (bytes switch
+    {
+        >= 1L << 30 => (bytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + " GB",
+        >= 1L << 20 => (bytes / (double)(1L << 20)).ToString("0", CultureInfo.InvariantCulture) + " MB",
+        _ => (bytes / 1024.0).ToString("0", CultureInfo.InvariantCulture) + " KB",
+    }).Replace('.', ',');
+
     private async Task ExecuteActionAsync(SystemCommand cmd, string label, Func<string, Task> say, CancellationToken ct)
     {
+        if (cmd.Verb == SystemVerb.Cleanup)
+        {
+            await ExecuteCleanupAsync(say, ct);
+            return;
+        }
         var verb = cmd.Verb switch { SystemVerb.Start => "start", SystemVerb.Stop => "stop", _ => "restart" };
         // Restarting the agent or the gateway interrupts this very conversation: answer first.
         if (ChannelServices.Contains(cmd.Service!))
@@ -235,7 +302,8 @@ public sealed partial class OwnerConsole
 
     private static string Verb(SystemVerb v) => v switch
     {
-        SystemVerb.Start => "avviare", SystemVerb.Stop => "fermare", SystemVerb.Restart => "riavviare", _ => v.ToString().ToLowerInvariant(),
+        SystemVerb.Start => "avviare", SystemVerb.Stop => "fermare", SystemVerb.Restart => "riavviare", SystemVerb.Cleanup => "pulire",
+        _ => v.ToString().ToLowerInvariant(),
     };
 
     private static string Gerund(SystemVerb v) => v switch
@@ -265,5 +333,6 @@ public sealed partial class OwnerConsole
         "• log <servizio> [righe] — es. log openwa 30\n" +
         "• audit [quanti] — ultimi eventi registrati\n" +
         "• avvia / ferma / riavvia <servizio> — chiedo conferma\n" +
+        "• spazio — spazio libero e backup; pulisci backup — chiedo conferma\n" +
         "Sessione: «sessione», «esci».";
 }

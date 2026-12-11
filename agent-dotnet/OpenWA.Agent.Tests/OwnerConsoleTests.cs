@@ -76,6 +76,16 @@ public sealed class FakeDashboard : HttpMessageHandler
         var path = request.RequestUri!.AbsolutePath;
         string body;
         if (path == "/api/status") body = Status;
+        else if (path == "/api/storage" && request.Method == HttpMethod.Get) body = """
+            {"disk":{"total":107000000000,"free":70000000000,"used_pct":35.6},"backups":550000000,
+             "plan":{"items":[{"path":"apps/agent-dotnet.prev","size":120000000,"reason":"copia precedente dell'agent"},
+                              {"path":"apps/agent-dotnet.bak-mfa","size":120000000,"reason":"copia precedente dell'agent"}],"total":240000000}}
+            """;
+        else if (path == "/api/storage/cleanup")
+        {
+            Actions.Add(path);
+            body = """{"freed":240000000,"deleted":["a","b"],"errors":[],"disk":{"free":70240000000}}""";
+        }
         else if (path.EndsWith("/log")) body = System.Text.Json.JsonSerializer.Serialize(new { log = Log });
         else if (request.Method == HttpMethod.Post)
         {
@@ -195,6 +205,25 @@ public class OwnerConsoleTests
         await Send("avvia n8n");
         Assert.Contains("già attivo", _said[^1]);
         Assert.False(await Send("sì"));
+    }
+
+    [Fact]
+    public async Task Space_ShowsFreeSpaceAndWhatCleanupWouldFree()
+    {
+        Assert.True(await Send("spazio"));
+        Assert.Contains("Spazio libero 65,2 GB", _said[^1]);
+        Assert.Contains("liberi 229 MB", _said[^1]);
+    }
+
+    [Fact]
+    public async Task CleanupBackups_WaitsForYes()
+    {
+        Assert.True(await Send("pulisci backup"));
+        Assert.Contains("2 × copia precedente dell'agent", _said[^1]);
+        Assert.Empty(_dash.Actions);
+        Assert.True(await Send("sì"));
+        Assert.Equal(["/api/storage/cleanup"], _dash.Actions);
+        Assert.Contains("Liberati 229 MB (2 elementi)", _said[^1]);
     }
 
     [Fact]

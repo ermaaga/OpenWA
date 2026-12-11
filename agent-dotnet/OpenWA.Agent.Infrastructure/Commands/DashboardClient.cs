@@ -6,6 +6,12 @@ namespace OpenWA.Agent.Infrastructure.Commands;
 public sealed record ServiceInfo(string Name, string Label, bool Running, long? UptimeSeconds, long? Rss, string? Protect,
     bool HasLog);
 
+public sealed record StorageItem(string Path, long Size, string Reason);
+
+public sealed record StorageInfo(long Total, long Free, double UsedPct, long Backups, IReadOnlyList<StorageItem> Plan, long PlanTotal);
+
+public sealed record CleanupResult(long Freed, int Deleted, IReadOnlyList<string> Errors, long Free);
+
 public sealed record PhoneInfo(double? Battery, bool? Charging, double? CpuTemp, long? MemTotal, long? MemAvail,
     long? DiskFree, double? WifiRssi);
 
@@ -40,8 +46,31 @@ public sealed class DashboardClient
         return (services, phone);
     }
 
+    /// <summary>Services a command can name: pages shown as cards (Audit, MFA) have no log and no actions.</summary>
     public async Task<IReadOnlyList<string>> ServiceNamesAsync(CancellationToken ct) =>
-        (await StatusAsync(ct)).Services.Select(s => s.Name).ToList();
+        (await StatusAsync(ct)).Services.Where(s => !(s.Protect == "self" && !s.HasLog)).Select(s => s.Name).ToList();
+
+    public async Task<StorageInfo> StorageAsync(CancellationToken ct)
+    {
+        using var doc = JsonDocument.Parse(await Client.GetStringAsync("/api/storage", ct));
+        var d = doc.RootElement.GetProperty("disk");
+        var plan = doc.RootElement.GetProperty("plan");
+        var items = plan.GetProperty("items").EnumerateArray()
+            .Select(i => new StorageItem(i.GetProperty("path").GetString()!, Long(i, "size") ?? 0, Str(i, "reason") ?? "")).ToList();
+        return new StorageInfo(Long(d, "total") ?? 0, Long(d, "free") ?? 0, Dbl(d, "used_pct") ?? 0,
+            Long(doc.RootElement, "backups") ?? 0, items, Long(plan, "total") ?? 0);
+    }
+
+    public async Task<CleanupResult> CleanupAsync(CancellationToken ct)
+    {
+        var response = await Client.PostAsync("/api/storage/cleanup", content: null, ct);
+        response.EnsureSuccessStatusCode();
+        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var r = doc.RootElement;
+        return new CleanupResult(Long(r, "freed") ?? 0, r.GetProperty("deleted").GetArrayLength(),
+            r.GetProperty("errors").EnumerateArray().Select(e => e.GetString() ?? "").ToList(),
+            Long(r.GetProperty("disk"), "free") ?? 0);
+    }
 
     public async Task<string> LogAsync(string service, int lines, CancellationToken ct)
     {
