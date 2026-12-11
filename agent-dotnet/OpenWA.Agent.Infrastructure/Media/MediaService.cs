@@ -51,6 +51,9 @@ public sealed partial class MediaService
     public static bool IsVoice(WebhookPayload p) =>
         p.Type is "voice" or "audio" || p.Media?.Mimetype?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true;
 
+    public static bool IsVideo(WebhookPayload p) =>
+        p.Type == "video" || p.Media?.Mimetype?.StartsWith("video/", StringComparison.OrdinalIgnoreCase) == true;
+
     public static bool IsImage(WebhookPayload p) =>
         p.Type == "image" || p.Type != "sticker" && p.Media?.Mimetype?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) == true;
 

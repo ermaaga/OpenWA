@@ -40,6 +40,14 @@ public class MediaTests
     public void AudioContext_LongNotesUseTheFullWindow() => Assert.Null(MediaService.AudioContext(44 + 26 * 32000L));
 
     [Fact]
+    public void Videos_AreRecognised()
+    {
+        Assert.True(MediaService.IsVideo(new WebhookPayload { Type = "video" }));
+        Assert.True(MediaService.IsVideo(new WebhookPayload { Type = "unknown", Media = new WebhookMedia { Mimetype = "video/mp4" } }));
+        Assert.False(MediaService.IsVideo(new WebhookPayload { Type = "image" }));
+    }
+
+    [Fact]
     public void Stickers_AreNotImages()
     {
         Assert.True(MediaService.IsImage(new WebhookPayload { Type = "image" }));

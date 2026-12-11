@@ -107,7 +107,14 @@ public sealed partial class TriageService
             }
             if (await _gate.AllowAsync(session, chatId, MessageText(payload), s, ct))
             {
-                if (MediaService.IsImage(payload) && _media.CanSee)
+                if (MediaService.IsVideo(payload))
+                {
+                    await _audit.LogAsync("agent", "media.video", "Video ricevuto: non ancora supportato", new { id = payload.Id }, "unsupported");
+                    await _whatsApp.SendAsync(session, chatId,
+                        "🎬 Per ora non posso guardare i video. Se ti serve, mandami una foto o uno screenshot, oppure scrivimi la domanda.",
+                        s.DryRun, ct);
+                }
+                else if (MediaService.IsImage(payload) && _media.CanSee)
                     await LookAtImageAsync(session, chatId, payload, s, ct);
                 else
                     await HandleOwnerAsync(session, chatId, payload, s, voice, ct);
