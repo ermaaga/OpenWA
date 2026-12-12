@@ -90,6 +90,13 @@ public sealed partial class ClaudeBridge
     [GeneratedRegex(@"^\s*(?:no|annulla|non\s+farlo|lascia\s+stare|stop)\s*[.!]*\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex NoRx();
 
+    /// <summary>"yes", "all" or "no" if Claude is waiting for a confirmation and the text answers it; otherwise null.</summary>
+    public string? ReplyKind(string text)
+    {
+        lock (_gate) if (_pending is null) return null;
+        return YesAllRx().IsMatch(text) ? "all" : YesRx().IsMatch(text) ? "yes" : NoRx().IsMatch(text) ? "no" : null;
+    }
+
     /// <summary>"sì" / "no" / "sì a tutto" to the action Claude is waiting for. False if nothing is waiting.</summary>
     public async Task<bool> TryHandleReplyAsync(string text, Func<string, Task> say)
     {

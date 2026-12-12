@@ -26,6 +26,12 @@ public enum OwnerAction
     Project,
     /// <summary>List of the projects.</summary>
     Projects,
+    /// <summary>Put a number (or the contact of a request) in the blacklist.</summary>
+    Blacklist,
+    /// <summary>Take a number (or the contact of a request) out of the blacklist.</summary>
+    Unblacklist,
+    /// <summary>List of the blacklisted numbers.</summary>
+    BlacklistList,
     /// <summary>A reminder the regex parser did not understand; the model's date is in <see cref="OwnerCommand.Reminder"/>.</summary>
     Remind,
 }
@@ -67,6 +73,24 @@ public static partial class OwnerCommandParser
     [GeneratedRegex(@"^(?:ignora|chiudi|archivia|lascia\s+stare)\b", RegexOptions.IgnoreCase)]
     private static partial Regex IgnoreRx();
 
+    [GeneratedRegex(@"^(?:(?:la\s+)?(?:blacklist|black\s+list|lista\s+nera)|(?:numeri\s+)?bloccati)\s*\??\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex BlacklistListRx();
+
+    [GeneratedRegex(@"^(?:(?:togli|toglilo|toglila|rimuovi|levalo|levala)\s+(?:dalla\s+)?(?:blacklist|black\s+list|lista\s+nera)|sblocca(?:lo|la)?)\b[\s:,.-]*(.*)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex UnblacklistRx();
+
+    [GeneratedRegex(@"^(?:(?:metti(?:lo|la)?|aggiungi(?:lo|la)?)\s+(?:in|nella)\s+(?:blacklist|black\s+list|lista\s+nera)|blacklist|black\s+list|blocca(?:lo|la)?)\b[\s:,.-]*(.*)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex BlacklistRx();
+
+    /// <summary>A phone number in the text, as digits with the country code ("333 123 4567" -> "393331234567"), or null.</summary>
+    public static string? PhoneNumber(string? text)
+    {
+        var digits = new string((text ?? string.Empty).Where(char.IsDigit).ToArray());
+        if (digits.StartsWith("00", StringComparison.Ordinal)) digits = digits[2..];
+        if (digits.Length == 10 && digits[0] == '3') digits = "39" + digits;   // Italian mobile without prefix
+        return digits.Length is >= 9 and <= 15 ? digits : null;
+    }
+
     [GeneratedRegex(@"^(?:i\s+)?(?:miei\s+|nostri\s+)?progetti\s*\??\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex ProjectsRx();
 
@@ -90,6 +114,12 @@ public static partial class OwnerCommandParser
             code = int.Parse(q.Groups[1].Value);
         }
 
+        // "blacklist" alone lists; with a request ("#12 blacklist", or quoting its summary) it blocks that contact.
+        if (code is null && BlacklistListRx().IsMatch(rest)) return new(OwnerAction.BlacklistList, code, null);
+        if (UnblacklistRx().Match(text.Trim()) is { Success: true } ub) return new(OwnerAction.Unblacklist, code, PhoneNumber(ub.Groups[1].Value));
+        if (BlacklistRx().Match(text.Trim()) is { Success: true } bl) return new(OwnerAction.Blacklist, code, PhoneNumber(bl.Groups[1].Value));
+        if (UnblacklistRx().Match(rest) is { Success: true }) return new(OwnerAction.Unblacklist, code, null);
+        if (BlacklistRx().Match(rest) is { Success: true }) return new(OwnerAction.Blacklist, code, null);
         if (ListRx().IsMatch(rest)) return new(OwnerAction.List, code, null);
         if (HelpRx().IsMatch(rest)) return new(OwnerAction.Help, code, null);
         if (DiscardedRx().IsMatch(rest)) return new(OwnerAction.Discarded, code, null);

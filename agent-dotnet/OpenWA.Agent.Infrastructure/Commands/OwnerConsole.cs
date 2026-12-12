@@ -49,6 +49,20 @@ public sealed partial class OwnerConsole
     /// Handles a confirmation answer or a fixed command written in full. False if the text is neither,
     /// so the caller can try the other commands.
     /// </summary>
+    /// <summary>True if <see cref="TryHandleAsync"/> would act on the text: a confirmation answer or a phone command.</summary>
+    public async Task<bool> IsCommandAsync(string text, CancellationToken ct)
+    {
+        if (YesRx().IsMatch(text) || NoRx().IsMatch(text))
+        {
+            lock (_gate) if (_pending is not null) return true;
+            return false;
+        }
+        IReadOnlyList<string> names;
+        try { names = await _dashboard.ServiceNamesAsync(ct); }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { names = []; }
+        return SystemCommandParser.Parse(text, names) is not null;
+    }
+
     public async Task<bool> TryHandleAsync(string text, Func<string, Task> say, CancellationToken ct)
     {
         if (YesRx().IsMatch(text) || NoRx().IsMatch(text))

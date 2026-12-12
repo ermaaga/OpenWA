@@ -7,30 +7,56 @@ using OpenWA.Agent.Infrastructure.Triage;
 
 namespace OpenWA.Agent.Infrastructure.Security;
 
+public enum GateStep
+{
+    /// <summary>Not a gate message: go on with the owner commands.</summary>
+    Continue,
+    /// <summary>The gate answered (auth, logout, session state).</summary>
+    Handled,
+    /// <summary>The code was right and a protected request was waiting: run it now.</summary>
+    Resume,
+}
+
+/// <summary>A protected request held until the owner gives the code.</summary>
+public sealed record HeldOwnerMessage(WebhookPayload Payload, bool Voice, DateTimeOffset At);
+
+public sealed record GateResult(GateStep Step, HeldOwnerMessage? Held = null);
+
 /// <summary>
-/// Stands between the owner's messages and the commands. With owner_auth enabled:
-/// "auth 123456" opens a session, "esci" closes it, "sessione" tells its state; any other message
-/// goes through only while a session is open. Every step is written to the audit.
+/// The owner's MFA, in two levels. Basic commands (answering contacts, issues, reminders, lists) need
+/// no code. Anything more (phone commands, Claude) needs an open session: without one the request is
+/// held and the owner is asked for the "parola magica"; the right code opens a 4-hour session and the
+/// held request runs. "auth 123456" opens a session at any time, "esci" closes it, "sessione" tells its
+/// state. Every step is written to the audit.
 /// </summary>
 public sealed partial class OwnerGate
 {
+    public static readonly TimeSpan HoldFor = TimeSpan.FromMinutes(10);
+
     private readonly OwnerAuthService _auth;
     private readonly WhatsAppSender _whatsApp;
     private readonly AuditLog _audit;
+    private readonly TimeProvider _clock;
     private readonly ILogger<OwnerGate> _logger;
     /// <summary>Session and chat the owner last wrote from: where the "session expired" notice goes.</summary>
     private (string Session, string Chat)? _lastOwnerChannel;
+    private HeldOwnerMessage? _held;
 
-    public OwnerGate(OwnerAuthService auth, WhatsAppSender whatsApp, AuditLog audit, ILogger<OwnerGate> logger)
+    public OwnerGate(OwnerAuthService auth, WhatsAppSender whatsApp, AuditLog audit, TimeProvider clock, ILogger<OwnerGate> logger)
     {
         _auth = auth;
         _whatsApp = whatsApp;
         _audit = audit;
+        _clock = clock;
         _logger = logger;
     }
 
-    [GeneratedRegex(@"^\s*(?:auth|mfa|codice)\s*[:=]?\s*(\d{6})\s*$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^\s*(?:auth|mfa|codice|otp)\s*[:=]?\s*(\d{3})\s?(\d{3})\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex AuthRx();
+
+    /// <summary>Just the code: accepted when a request is waiting for the "parola magica".</summary>
+    [GeneratedRegex(@"^\s*(\d{3})\s?(\d{3})\s*[.!]?\s*$")]
+    private static partial Regex BareCodeRx();
 
     [GeneratedRegex(@"^\s*(?:esci|logout|chiudi\s+(?:la\s+)?sessione)\s*[.!]?\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex LogoutRx();
@@ -38,23 +64,34 @@ public sealed partial class OwnerGate
     [GeneratedRegex(@"^\s*(?:sessione|stato\s+sessione)\s*\??\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex StatusRx();
 
-    /// <summary>True if the message may go on to the owner commands; otherwise the gate has already answered.</summary>
-    public async Task<bool> AllowAsync(string session, string ownerChat, string text, TriageSettings s, CancellationToken ct)
+    private HeldOwnerMessage? Held => _held is { } h && _clock.GetUtcNow() - h.At <= HoldFor ? h : null;
+
+    /// <summary>Every owner message passes here first: codes, logout and session state are the gate's.</summary>
+    public async Task<GateResult> HandleAsync(string session, string ownerChat, string text, TriageSettings s, CancellationToken ct)
     {
-        if (!s.OwnerAuth.Enabled) return true;
+        if (!s.OwnerAuth.Enabled) return new(GateStep.Continue);
         _lastOwnerChannel = (session, ownerChat);
         Task Say(string message) => _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
 
         await ReportExpiryAsync(s, ct);
 
-        if (AuthRx().Match(text) is { Success: true } m)
+        var held = Held;
+        var m = AuthRx().Match(text);
+        if (!m.Success && held is not null) m = BareCodeRx().Match(text);
+        if (m.Success)
         {
-            var r = await _auth.AuthenticateAsync(m.Groups[1].Value, s.OwnerAuth);
+            var r = await _auth.AuthenticateAsync(m.Groups[1].Value + m.Groups[2].Value, s.OwnerAuth);
             switch (r.Result)
             {
                 case AuthResult.Ok:
                     await _audit.LogAsync("owner", "auth.ok", "Sessione MFA aperta",
-                        new { expires_at = Iso(r.ExpiresAt!.Value), hours = s.OwnerAuth.SessionHours }, "ok");
+                        new { expires_at = Iso(r.ExpiresAt!.Value), hours = s.OwnerAuth.SessionHours, resumed = held is not null }, "ok");
+                    _held = null;
+                    if (held is not null)
+                    {
+                        await Say($"🔓 Giusta. Sessione aperta fino alle {Local(r.ExpiresAt!.Value)}: procedo con la tua richiesta.");
+                        return new(GateStep.Resume, held);
+                    }
                     await Say($"🔓 Sessione aperta fino alle {Local(r.ExpiresAt!.Value)}. Scrivi «esci» per chiuderla prima.");
                     break;
                 case AuthResult.WrongCode:
@@ -62,52 +99,72 @@ public sealed partial class OwnerGate
                     var replay = r.Result == AuthResult.Replayed;
                     await _audit.LogAsync("owner", "auth.fail", replay ? "Codice MFA già usato" : "Codice MFA sbagliato",
                         new { reason = replay ? "replayed" : "wrong", failures_left = r.FailuresLeft }, "denied");
-                    await Say((replay ? "❌ Codice già usato: aspetta il prossimo di Authy." : "❌ Codice non valido.") +
+                    await Say((replay ? "❌ Codice già usato: aspetta il prossimo di Authy." : "❌ Parola magica sbagliata.") +
                               $" Tentativi rimasti: {r.FailuresLeft}.");
                     break;
                 case AuthResult.LockedOut:
+                    _held = null;
                     await _audit.LogAsync("owner", "auth.lockout", "Accesso MFA bloccato per troppi codici sbagliati",
                         new { locked_until = Iso(r.LockedUntil!.Value) }, "denied");
-                    await Say($"⛔ Troppi codici sbagliati: accesso bloccato fino alle {Local(r.LockedUntil!.Value)}.");
+                    await Say($"⛔ Troppi codici sbagliati: comandi protetti bloccati fino alle {Local(r.LockedUntil!.Value)}.");
                     break;
                 case AuthResult.NotConfigured:
                     await _audit.LogAsync("owner", "auth.not_configured", "Codice MFA ricevuto ma MFA non configurato", outcome: "error");
-                    await Say("⚠️ MFA non configurato sul telefono: nessun comando viene accettato.");
+                    await Say("⚠️ MFA non configurato sul telefono: configuralo dalla dashboard (MFA · Authy).");
                     break;
             }
-            return false;
+            return new(GateStep.Handled);
         }
 
         if (LogoutRx().IsMatch(text))
         {
+            _held = null;
             var was = await _auth.LogoutAsync();
             await _audit.LogAsync("owner", "auth.logout", was ? "Sessione MFA chiusa dal titolare" : "Esci senza sessione aperta", outcome: "ok");
             await Say(was ? "🔒 Sessione chiusa." : "Non c'era una sessione aperta.");
-            return false;
+            return new(GateStep.Handled);
         }
 
-        var status = await _auth.StatusAsync();
         if (StatusRx().IsMatch(text))
         {
+            var status = await _auth.StatusAsync();
             await _audit.LogAsync("owner", "auth.status", status.Active ? "Sessione attiva" : "Sessione non attiva", outcome: "ok");
             await Say(status.Active ? $"🔓 Sessione attiva fino alle {Local(status.ExpiresAt!.Value)}."
-                : status.LockedUntil is { } lu ? $"⛔ Accesso bloccato fino alle {Local(lu)}."
-                : "🔒 Nessuna sessione attiva. Scrivi «auth» seguito dal codice di Authy.");
-            return false;
+                : status.LockedUntil is { } lu ? $"⛔ Comandi protetti bloccati fino alle {Local(lu)}."
+                : "🔒 Nessuna sessione: i comandi base funzionano, per gli altri ti chiederò la parola magica.");
+            return new(GateStep.Handled);
         }
 
+        return new(GateStep.Continue);
+    }
+
+    /// <summary>
+    /// Called before a protected action. True with an open session (or MFA off); otherwise the request is held,
+    /// the owner is asked for the code, and false is returned: the caller stops.
+    /// </summary>
+    public async Task<bool> ElevateAsync(string session, string ownerChat, WebhookPayload payload, bool voice, TriageSettings s,
+        CancellationToken ct)
+    {
+        if (!s.OwnerAuth.Enabled) return true;
+        var status = await _auth.StatusAsync();
         if (status.Active) return true;
+        Task Say(string message) => _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
 
         if (!_auth.IsConfigured)
         {
-            await _audit.LogAsync("owner", "auth.not_configured", "Comando rifiutato: MFA non configurato", outcome: "denied");
-            await Say("⚠️ MFA non configurato sul telefono: nessun comando viene accettato.");
+            await _audit.LogAsync("owner", "auth.not_configured", "Richiesta protetta rifiutata: MFA non configurato", outcome: "denied");
+            await Say("⚠️ MFA non configurato sul telefono: configuralo dalla dashboard (MFA · Authy).");
             return false;
         }
-        await _audit.LogAsync("owner", "auth.required", "Comando rifiutato: nessuna sessione MFA", outcome: "denied");
-        await Say(status.LockedUntil is { } locked
-            ? $"⛔ Accesso bloccato fino alle {Local(locked)} per troppi codici sbagliati."
-            : "🔒 Sessione chiusa. Scrivi «auth» seguito dal codice di Authy, es. auth 123456.");
+        if (status.LockedUntil is { } locked)
+        {
+            await _audit.LogAsync("owner", "auth.required", "Richiesta protetta rifiutata: accesso bloccato", outcome: "denied");
+            await Say($"⛔ Comandi protetti bloccati fino alle {Local(locked)} per troppi codici sbagliati.");
+            return false;
+        }
+        _held = new HeldOwnerMessage(payload, voice, _clock.GetUtcNow());
+        await _audit.LogAsync("owner", "auth.required", "Richiesta protetta: chiesta la parola magica", outcome: "held");
+        await Say("🔐 Dammi la parola magica (il codice di Authy).");
         return false;
     }
 
@@ -123,7 +180,7 @@ public sealed partial class OwnerGate
         {
             try
             {
-                await _whatsApp.SendAsync(ch.Session, ch.Chat, "🔒 Sessione scaduta. Per altri comandi scrivi «auth» con il codice di Authy.", s.DryRun, ct);
+                await _whatsApp.SendAsync(ch.Session, ch.Chat, "🔒 Sessione scaduta: per i comandi protetti ti richiederò la parola magica.", s.DryRun, ct);
             }
             catch (Exception ex)
             {

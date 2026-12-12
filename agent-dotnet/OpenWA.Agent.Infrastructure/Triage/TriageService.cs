@@ -87,9 +87,11 @@ public sealed partial class TriageService
         // Every incoming message starts a request: the events it causes share this correlation id.
         AuditLog.BeginRequest();
         var isOwner = OwnerCommandParser.IsOwner(chatId, s.Owner);
-        var ignored = !isOwner && IsIgnoredChat(chatId, payload, s);
+        // Blacklisted numbers: kept in the audit, nothing else (no transcription, no request, no answer).
+        var blocked = !isOwner && !chatId.EndsWith("@g.us", StringComparison.Ordinal) && _db.IsBlacklisted(OwnerCommandParser.Digits(chatId));
+        var ignored = !isOwner && (blocked || IsIgnoredChat(chatId, payload, s));
         await _audit.LogAsync(isOwner ? "owner" : "contact", "message.in", MessageText(payload),
-            new { chat = chatId, type = payload.Type, id = payload.Id }, ignored ? "ignored" : null);
+            new { chat = chatId, type = payload.Type, id = payload.Id }, blocked ? "blocked" : ignored ? "ignored" : null);
 
         // Voice notes become text first, so every rule below (MFA, commands, triage) applies to them too.
         var voice = false;
@@ -98,7 +100,7 @@ public sealed partial class TriageService
             var transcript = await TranscribeAsync(session, chatId, payload, isOwner, ct);
             if (transcript is null)
             {
-                if (isOwner && await _gate.AllowAsync(session, chatId, "[vocale]", s, ct))
+                if (isOwner)
                     await _whatsApp.SendAsync(session, chatId, "🎙️ Non sono riuscito a capire il vocale: puoi ripeterlo o scriverlo?", s.DryRun, ct);
                 return;
             }
@@ -117,7 +119,15 @@ public sealed partial class TriageService
                     s.DryRun, ct);
                 return;
             }
-            if (await _gate.AllowAsync(session, chatId, MessageText(payload), s, ct))
+            var gate = await _gate.HandleAsync(session, chatId, MessageText(payload), s, ct);
+            if (gate.Step == GateStep.Handled) return;
+            if (gate.Held is { } held)
+            {
+                // The code was right: the request that asked for it runs now.
+                payload = held.Payload;
+                voice = held.Voice;
+            }
+            Task<bool> Elevate() => _gate.ElevateAsync(session, chatId, payload, voice, s, ct);
             {
                 if (MediaService.IsVideo(payload))
                 {
@@ -129,13 +139,13 @@ public sealed partial class TriageService
                 else if (MediaService.IsImage(payload) && _media.CanSee)
                     await LookAtImageAsync(session, chatId, payload, s, ct);
                 else
-                    await HandleOwnerAsync(session, chatId, payload, s, voice, ct);
+                    await HandleOwnerAsync(session, chatId, payload, s, voice, Elevate, ct);
             }
             return;
         }
         if (ignored)
         {
-            _logger.LogInformation("Triage: message from {ChatId} ignored (group or broadcast)", chatId);
+            _logger.LogInformation("Triage: message from {ChatId} ignored ({Why})", chatId, blocked ? "blacklist" : "group or broadcast");
             return;
         }
 
@@ -492,6 +502,13 @@ public sealed partial class TriageService
         {
             case IntakeDecision.Discard d:
                 await CloseAsync(r.Code, "auto-" + d.Kind, null);
+                if (d.Kind == TriageKind.Spam && !r.ChatId.EndsWith("@g.us", StringComparison.Ordinal) &&
+                    _db.Blacklist(OwnerCommandParser.Digits(r.ChatId), r.ChatId, "auto-spam", $"richiesta #{r.Code} classificata spam",
+                        r.Messages.FirstOrDefault()?.Text))
+                {
+                    await _audit.LogAsync("agent", "blacklist.add", $"{Phone(r.ChatId)} in blacklist: spam (#{r.Code})",
+                        new { number = OwnerCommandParser.Digits(r.ChatId), source = "auto-spam", code = r.Code }, "ok");
+                }
                 _logger.LogInformation("Triage: request #{Code} archived automatically ({Kind}), no reply", r.Code, d.Kind);
                 break;
             case IntakeDecision.Ask q:
@@ -594,13 +611,24 @@ public sealed partial class TriageService
                         TimeZoneInfo.ConvertTime(c, ReminderParser.Rome).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) == today)
             .OrderBy(r => r.Code).ToList();
         _db.Set("noise_digest_date", today);
-        if (noise.Count == 0) return;
-        var text = $"🌙 Oggi ho archiviato {noise.Count} {(noise.Count == 1 ? "messaggio" : "messaggi")} senza rispondere (saluti, ok, emoji):\n" +
-                   string.Join("\n", noise.Take(15).Select(r => $"#{r.Code} {Phone(r.ChatId)}: «{Truncate(string.Join(" / ", r.Messages.Select(m => m.Text)), 60)}»")) +
-                   "\nSe uno andava gestito: #codice riapri";
+        var midnight = new DateTimeOffset(local.Date, local.Offset);
+        var spam = _db.BlacklistEntries(midnight).Where(b => b.Source == "auto-spam").ToList();
+        if (noise.Count == 0 && spam.Count == 0) return;
+        var parts = new List<string>();
+        if (noise.Count > 0)
+            parts.Add($"🌙 Oggi ho archiviato {noise.Count} {(noise.Count == 1 ? "messaggio" : "messaggi")} senza rispondere (saluti, ok, emoji):\n" +
+                      string.Join("\n", noise.Take(15).Select(r => $"#{r.Code} {Phone(r.ChatId)}: «{Truncate(string.Join(" / ", r.Messages.Select(m => m.Text)), 60)}»")) +
+                      "\nSe uno andava gestito: #codice riapri");
+        if (spam.Count > 0)
+            parts.Add($"🚫 Messi in blacklist oggi per spam: {spam.Count}\n" +
+                      string.Join("\n", spam.Take(15).Select(b => $"+{b.Number}: «{Truncate(b.Sample ?? "", 60)}»")) +
+                      "\nPer toglierne uno: «togli dalla blacklist <numero>», o dalla dashboard (Blacklist).");
+        var text = string.Join("\n\n", parts);
+        var session = noise.FirstOrDefault()?.Session ?? (await _store.ReadAsync()).Requests.LastOrDefault()?.Session;
+        if (session is null) return;
         try
         {
-            await _whatsApp.SendAsync(noise[0].Session, OwnerChatId(s.Owner), text, s.DryRun, ct);
+            await _whatsApp.SendAsync(session, OwnerChatId(s.Owner), text, s.DryRun, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -610,8 +638,9 @@ public sealed partial class TriageService
 
     // ------------------------------------------------------------------ owner commands
 
+    /// <param name="elevate">Before a protected action: true with an open MFA session, otherwise the request is held and the code asked.</param>
     private async Task HandleOwnerAsync(string session, string ownerChat, WebhookPayload payload, TriageSettings s, bool voice,
-        CancellationToken ct)
+        Func<Task<bool>> elevate, CancellationToken ct)
     {
         var text = MessageText(payload);
 
@@ -636,12 +665,25 @@ public sealed partial class TriageService
             await _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
         }
 
-        // 0: "sì"/"no" to an action Claude is waiting for
-        if (await _claude.TryHandleReplyAsync(text, Say)) return;
+        // Basic commands (contacts' requests, issues, reminders, blacklist) need no code; phone commands and Claude do.
+        // 0: "sì"/"no" to an action Claude is waiting for ("no" needs no code)
+        if (_claude.ReplyKind(text) is { } reply)
+        {
+            if (reply != "no" && !await elevate()) return;
+            if (await _claude.TryHandleReplyAsync(text, Say)) return;
+        }
         // 1-2: answer to a pending confirmation, or a fixed phone command written in full
-        if (await _console.TryHandleAsync(text, Say, ct)) return;
-        // "claude: …", "claude stop", "claude nuova", "claude stato"
-        if (await _claude.TryHandleCommandAsync(session, ownerChat, text, voice, Say)) return;
+        if (await _console.IsCommandAsync(text, ct))
+        {
+            if (!await elevate()) return;
+            if (await _console.TryHandleAsync(text, Say, ct)) return;
+        }
+        // "claude: …", "claude stop", "claude nuova", "claude stato" (stop needs no code)
+        if (OpenWA.Agent.Infrastructure.Claude.ClaudeBridge.ParseCommand(text).Command is var cc && cc != OpenWA.Agent.Infrastructure.Claude.ClaudeBridge.Command.None)
+        {
+            if (cc != OpenWA.Agent.Infrastructure.Claude.ClaudeBridge.Command.Stop && !await elevate()) return;
+            if (await _claude.TryHandleCommandAsync(session, ownerChat, text, voice, Say)) return;
+        }
         // reminders: list, cancel, snooze, or a request whose time is written in a common way
         if (await _reminders.TryHandleAsync(session, ownerChat, text, voice, Say)) return;
 
@@ -684,9 +726,16 @@ public sealed partial class TriageService
                     await Say("⏰ Non ho capito quando ricordartelo. Prova così: «ricordami domani alle 9 di …» o «tra 30 minuti …».");
                     return;
                 case OwnerAction.System:
+                    if (!await elevate()) return;
                     await _console.RunAsync(cmd.System!, "llm", Say, ct);
                     return;
+                case OwnerAction.Blacklist:
+                case OwnerAction.Unblacklist:
+                case OwnerAction.BlacklistList:
+                    await Say(await BlacklistCommandAsync(cmd, s));
+                    return;
                 case OwnerAction.Claude:
+                    if (!await elevate()) return;
                     await _claude.SubmitAsync(new OpenWA.Agent.Infrastructure.Claude.ClaudeJob(session, ownerChat, text, voice), Say);
                     return;
                 case OwnerAction.Discarded:
@@ -881,7 +930,7 @@ public sealed partial class TriageService
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { services = []; }
             var answer = await CompleteAsync(
                 "Sei l'assistente del titolare. Interpreta il suo messaggio e rispondi SOLO con JSON " +
-                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|system|claude|remind|project|projects|none\", \"code\": numero o null, \"text\": stringa o null, " +
+                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|system|claude|remind|project|projects|blacklist|unblacklist|blacklist_list|none\", \"code\": numero o null, \"text\": stringa o null, " +
                 "\"command\": \"status|phone|log|audit|start|stop|restart|space|cleanup\" o null, \"service\": stringa o null, \"lines\": numero o null, " +
                 "\"when\": stringa o null, \"repeat\": stringa o null}. " +
                 $"system: un comando sul telefono-server. command status = stato dei servizi; phone = batteria, temperatura, memoria; log = ultime righe del log di un servizio; " +
@@ -893,6 +942,7 @@ public sealed partial class TriageService
                 "issue: creare una issue di sviluppo (text = repository e note, se indicati); reply: rispondere alla persona " +
                 "(text = il testo esatto da inviarle); ignore: archiviare la richiesta; split: separare gli ultimi messaggi in una nuova richiesta (text = quanti, se indicato); list: elencare le richieste aperte; discarded: vedere i messaggi archiviati in automatico; reopen: riaprire una richiesta archiviata; " +
                 "project: dire a quale progetto si riferisce una richiesta (text = \"sì\" se il software nominato è nostro, \"no\" se non lo è, altrimenti il nome del progetto); projects: elencare i progetti. " +
+                "blacklist: bloccare un numero o il contatto di una richiesta (text = il numero, se scritto); unblacklist: sbloccarlo; blacklist_list: vedere i numeri bloccati. " +
                 "none: non è un comando. code: il numero della richiesta, se si capisce.",
                 $"Richieste aperte:\n{string.Join("\n", open.Select(r => $"#{r.Code} {Phone(r.ChatId)}: {r.Summary ?? r.Messages.LastOrDefault()?.Text}"))}\n\nMessaggio del titolare: {text}",
                 ct);
@@ -913,6 +963,9 @@ public sealed partial class TriageService
                     "help" => new(OwnerAction.Help, code, null),
                     "claude" => new(OwnerAction.Claude, code, text),
                     "project" => new(OwnerAction.Project, code, t),
+                    "blacklist" => new(OwnerAction.Blacklist, code, OwnerCommandParser.PhoneNumber(t)),
+                    "unblacklist" => new(OwnerAction.Unblacklist, code, OwnerCommandParser.PhoneNumber(t)),
+                    "blacklist_list" => new(OwnerAction.BlacklistList, code, null),
                     "projects" => new(OwnerAction.Projects, code, null),
                     "remind" => new(OwnerAction.Remind, code, t, Reminder: ReminderParser.FromModel(t,
                         json.TryGetProperty("when", out var wh) && wh.ValueKind == JsonValueKind.String ? wh.GetString() : null,
@@ -997,6 +1050,52 @@ public sealed partial class TriageService
                "\n\nSe uno andava gestito: #codice riapri";
     }
 
+    private async Task<string> BlacklistCommandAsync(OwnerCommand cmd, TriageSettings s)
+    {
+        if (cmd.Action == OwnerAction.BlacklistList)
+        {
+            var list = _db.BlacklistEntries();
+            if (list.Count == 0) return "🚫 La blacklist è vuota.";
+            return $"🚫 Blacklist ({list.Count}):\n" +
+                   string.Join("\n", list.Take(30).Select(b =>
+                       $"+{b.Number} · {TimeZoneInfo.ConvertTime(b.AddedAt, ReminderParser.Rome):dd/MM} · {(b.Source == "auto-spam" ? "spam" : "da te")}" +
+                       (b.Sample is { Length: > 0 } x ? $" — «{Truncate(x, 50)}»" : ""))) +
+                   (list.Count > 30 ? $"\n… e altri {list.Count - 30}: li vedi tutti dalla dashboard." : "") +
+                   "\nPer toglierne uno: «togli dalla blacklist <numero>».";
+        }
+
+        // The number: written in the message, or the contact of the request (#code or quoted summary).
+        var number = cmd.Text;
+        TriageRequest? request = null;
+        if (number is null && cmd.Code is { } code)
+        {
+            request = (await _store.ReadAsync()).Requests.FirstOrDefault(r => r.Code == code);
+            if (request is null) return $"Non trovo la richiesta #{code}.";
+            number = OwnerCommandParser.Digits(request.ChatId);
+        }
+        var verb = cmd.Action == OwnerAction.Blacklist ? "metto in blacklist" : "tolgo dalla blacklist";
+        if (number is null) return $"Chi {verb}? Scrivi il numero (es. «blacklist 3331234567») o il codice della richiesta (es. «#12 blacklist»).";
+        if (OwnerCommandParser.IsOwner(number + "@c.us", s.Owner)) return "Questo è il tuo numero: non lo metto in blacklist 🙂";
+
+        if (cmd.Action == OwnerAction.Unblacklist)
+        {
+            var removed = _db.Unblacklist(number);
+            if (removed) await _audit.LogAsync("owner", "blacklist.remove", $"+{number} tolto dalla blacklist", new { number, source = "owner" }, "ok");
+            return removed ? $"✅ +{number} tolto dalla blacklist: i suoi prossimi messaggi tornano come richieste normali."
+                           : $"+{number} non era in blacklist.";
+        }
+
+        var added = _db.Blacklist(number, request?.ChatId ?? number + "@c.us", "owner", request is null ? "dal titolare" : $"richiesta #{request.Code}",
+            request?.Messages.FirstOrDefault()?.Text);
+        if (added) await _audit.LogAsync("owner", "blacklist.add", $"+{number} in blacklist", new { number, source = "owner", code = request?.Code }, "ok");
+        if (request is { Status: not TriageStatus.Closed }) await CloseAsync(request.Code, "blacklisted", null);
+        return added
+            ? $"🚫 +{number} in blacklist: i suoi messaggi verranno ignorati, senza risposta." +
+              (request is { Status: not TriageStatus.Closed } ? $" Ho chiuso anche la richiesta #{request.Code}." : "") +
+              "\nPer toglierlo: «togli dalla blacklist " + number + "»."
+            : $"+{number} era già in blacklist.";
+    }
+
     private async Task ReopenAsync(int? code, Func<string, Task> say)
     {
         if (code is null)
@@ -1010,6 +1109,7 @@ public sealed partial class TriageService
             if (r is null || r.Status != TriageStatus.Closed) return r is null ? (bool?)null : false;
             // Treated as a real request: summarised again at the next check.
             r.Status = TriageStatus.Collecting;
+            if (r.Outcome == "auto-spam") _db.Unblacklist(OwnerCommandParser.Digits(r.ChatId));
             r.Kind = TriageKind.Request;
             r.Ready = true;
             r.ReadyReason = "riaperta dal titolare";
@@ -1054,7 +1154,10 @@ public sealed partial class TriageService
                "• scartate — messaggi archiviati in automatico (saluti, spam)\n" +
                "• #12 riapri — riapre una richiesta archiviata per errore\n" +
                "• #12 progetto sì / no / <nome> — a quale nostro progetto si riferisce\n" +
-               "• progetti — elenco; progetto <nome> repo utente/repository — dove vanno le issue";
+               "• progetti — elenco; progetto <nome> repo utente/repository — dove vanno le issue\n" +
+               "• #12 blacklist / blacklist <numero> — blocco il contatto (chi manda spam ci finisce da solo)\n" +
+               "• togli dalla blacklist <numero>; blacklist — elenco dei bloccati\n" +
+               "🔐 Senza codice: questi comandi e i promemoria. Comandi del telefono e Claude: ti chiedo la parola magica (codice di Authy), valida 4 ore.";
     }
 
     // ------------------------------------------------------------------ helpers

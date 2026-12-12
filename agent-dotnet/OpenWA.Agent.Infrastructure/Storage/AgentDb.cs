@@ -11,6 +11,8 @@ public sealed record InboxItem(long Id, string Session, string ChatId, string? M
 /// <param name="Ours">False for software the owner said is not one of his projects (asked once).</param>
 public sealed record Project(long Id, string Name, bool Ours, string? Repo);
 
+public sealed record BlacklistEntry(string Number, DateTimeOffset AddedAt, string Source, string? Reason, string? Sample);
+
 public sealed record Reminder(long Id, string Session, string ChatId, string Text, DateTimeOffset DueAt, string? Repeat, bool Voice,
     string Status, int SentCount, DateTimeOffset? LastSentAt);
 
@@ -119,6 +121,20 @@ public sealed class AgentDb
                         );
                         CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                         PRAGMA user_version = 2;
+                        """);
+                }
+                if (version < 3)
+                {
+                    Exec(con, """
+                        CREATE TABLE IF NOT EXISTS blacklist (
+                          number TEXT PRIMARY KEY,                  -- digits only, e.g. 393331234567
+                          chat_id TEXT,
+                          added_at TEXT NOT NULL,
+                          source TEXT NOT NULL,                     -- auto-spam | owner | dashboard
+                          reason TEXT,
+                          sample TEXT                               -- the message that caused it, shortened
+                        );
+                        PRAGMA user_version = 3;
                         """);
                 }
             }
@@ -333,6 +349,48 @@ public sealed class AgentDb
         using var con = Open();
         using var cmd = Cmd(con, "SELECT COUNT(*) FROM contact_projects WHERE project_id = $p", ("$p", projectId));
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    // ------------------------------------------------------------------ blacklist
+
+    public bool IsBlacklisted(string number)
+    {
+        if (number.Length == 0) return false;
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT 1 FROM blacklist WHERE number = $n", ("$n", number));
+        return cmd.ExecuteScalar() is not null;
+    }
+
+    /// <summary>Adds the number; false if it was already there.</summary>
+    public bool Blacklist(string number, string? chatId, string source, string? reason, string? sample)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, """
+            INSERT INTO blacklist (number, chat_id, added_at, source, reason, sample) VALUES ($n, $c, $t, $s, $r, $m)
+            ON CONFLICT(number) DO NOTHING
+            """, ("$n", number), ("$c", chatId), ("$t", Now), ("$s", source), ("$r", reason),
+            ("$m", sample is null ? null : sample.Length > 200 ? sample[..200] + "…" : sample));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    public bool Unblacklist(string number)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "DELETE FROM blacklist WHERE number = $n", ("$n", number));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    public IReadOnlyList<BlacklistEntry> BlacklistEntries(DateTimeOffset? since = null)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT number, added_at, source, reason, sample FROM blacklist WHERE added_at >= $s ORDER BY added_at DESC",
+            ("$s", since is { } x ? Iso(x) : ""));
+        using var r = cmd.ExecuteReader();
+        var list = new List<BlacklistEntry>();
+        while (r.Read())
+            list.Add(new(r.GetString(0), ParseIso(r.GetString(1)), r.GetString(2),
+                r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4)));
+        return list;
     }
 
     // ------------------------------------------------------------------ settings kept across restarts

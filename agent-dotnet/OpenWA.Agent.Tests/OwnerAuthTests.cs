@@ -164,29 +164,68 @@ public sealed class OwnerGateTests : IDisposable
             NullLogger<OwnerAuthService>.Instance);
         var audit = new AuditLog("", NullLogger<AuditLog>.Instance);
         var sender = new WhatsAppSender(Mock.Of<IHttpClientFactory>(), audit, NullLogger<WhatsAppSender>.Instance);
-        _gate = new OwnerGate(auth, sender, audit, NullLogger<OwnerGate>.Instance);
+        _gate = new OwnerGate(auth, sender, audit, _clock, NullLogger<OwnerGate>.Instance);
     }
 
     public void Dispose() => Directory.Delete(_dir, true);
 
-    private Task<bool> Send(string text) => _gate.AllowAsync("bot", "391234567890@c.us", text, _settings, CancellationToken.None);
+    private const string Chat = "391234567890@c.us";
+
+    private async Task<GateStep> Send(string text) =>
+        (await _gate.HandleAsync("bot", Chat, text, _settings, CancellationToken.None)).Step;
+
+    /// <summary>A protected action: true if it may run now.</summary>
+    private Task<bool> Protected(string text = "riavvia openwa") =>
+        _gate.ElevateAsync("bot", Chat, new WebhookPayload { Body = text }, false, _settings, CancellationToken.None);
 
     private string Code() => Totp.Code(Totp.DecodeBase32(SecretB32), Totp.StepOf(_clock.Now));
 
     [Fact]
-    public async Task WithoutSession_CommandsAreBlocked()
+    public async Task BasicCommands_PassWithoutSession()
     {
-        Assert.False(await Send("aperte"));
+        Assert.Equal(GateStep.Continue, await Send("#12 rispondi: arrivo"));
+        Assert.Equal(GateStep.Continue, await Send("aperte"));
     }
 
     [Fact]
-    public async Task AuthMessage_IsConsumed_ThenCommandsPass_UntilLogout()
+    public async Task ProtectedAction_AsksTheMagicWord_ThenResumesTheHeldRequest()
     {
-        Assert.False(await Send("auth " + Code()));
-        Assert.True(await Send("aperte"));
-        Assert.False(await Send("sessione"));
-        Assert.False(await Send("esci"));
-        Assert.False(await Send("aperte"));
+        Assert.False(await Protected("riavvia openwa"));
+        var r = await _gate.HandleAsync("bot", Chat, Code(), _settings, CancellationToken.None);   // just the code
+        Assert.Equal(GateStep.Resume, r.Step);
+        Assert.Equal("riavvia openwa", r.Held!.Payload.Body);
+        Assert.True(await Protected());                       // session open now
+    }
+
+    [Fact]
+    public async Task BareCode_WithoutHeldRequest_IsNotAGateMessage() =>
+        Assert.Equal(GateStep.Continue, await Send(Code()));
+
+    [Fact]
+    public async Task HeldRequest_Expires()
+    {
+        await Protected();
+        _clock.Advance(OwnerGate.HoldFor + TimeSpan.FromMinutes(1));
+        Assert.Equal(GateStep.Continue, await Send(Code()));
+    }
+
+    [Fact]
+    public async Task WrongMagicWord_KeepsTheRequestHeld()
+    {
+        await Protected("claude: ciao");
+        Assert.Equal(GateStep.Handled, await Send("000000"));
+        var r = await _gate.HandleAsync("bot", Chat, "auth " + Code(), _settings, CancellationToken.None);
+        Assert.Equal("claude: ciao", r.Held!.Payload.Body);
+    }
+
+    [Fact]
+    public async Task AuthMessage_OpensSession_UntilLogout()
+    {
+        Assert.Equal(GateStep.Handled, await Send("auth " + Code()));
+        Assert.True(await Protected());
+        Assert.Equal(GateStep.Handled, await Send("sessione"));
+        Assert.Equal(GateStep.Handled, await Send("esci"));
+        Assert.False(await Protected());
     }
 
     [Fact]
@@ -194,14 +233,15 @@ public sealed class OwnerGateTests : IDisposable
     {
         await Send("AUTH: " + Code());
         _clock.Advance(TimeSpan.FromHours(4) + TimeSpan.FromMinutes(1));
-        Assert.False(await Send("aperte"));
+        Assert.False(await Protected());
     }
 
     [Fact]
     public async Task Disabled_LetsEverythingThrough()
     {
         _settings.OwnerAuth.Enabled = false;
-        Assert.True(await Send("aperte"));
+        Assert.Equal(GateStep.Continue, await Send("auth 123456"));
+        Assert.True(await Protected());
     }
 }
 

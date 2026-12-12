@@ -163,3 +163,51 @@ public sealed class ProjectStoreTests : IDisposable
         Assert.Null(_db.Get("missing"));
     }
 }
+
+public class BlacklistCommandTests
+{
+    [Theory]
+    [InlineData("blacklist", OwnerAction.BlacklistList, null, null)]
+    [InlineData("lista nera?", OwnerAction.BlacklistList, null, null)]
+    [InlineData("bloccati", OwnerAction.BlacklistList, null, null)]
+    [InlineData("#12 blacklist", OwnerAction.Blacklist, 12, null)]
+    [InlineData("#12 bloccalo", OwnerAction.Blacklist, 12, null)]
+    [InlineData("mettilo in blacklist #7", OwnerAction.Blacklist, 7, null)]
+    [InlineData("blacklist 333 123 4567", OwnerAction.Blacklist, null, "393331234567")]
+    [InlineData("metti in lista nera +39 333 1234567", OwnerAction.Blacklist, null, "393331234567")]
+    [InlineData("togli dalla blacklist 393331234567", OwnerAction.Unblacklist, null, "393331234567")]
+    [InlineData("sblocca 0044 7700 900123", OwnerAction.Unblacklist, null, "447700900123")]
+    [InlineData("#5 sbloccalo", OwnerAction.Unblacklist, 5, null)]
+    public void Parse(string text, OwnerAction action, int? code, string? number)
+    {
+        var c = OwnerCommandParser.Parse(text, null);
+        Assert.Equal((action, code, number), (c.Action, c.Code, c.Text));
+    }
+
+    [Fact]
+    public void QuotedSummary_GivesTheCode()
+    {
+        var c = OwnerCommandParser.Parse("bloccalo", "📥 Richiesta #31 da +39…");
+        Assert.Equal((OwnerAction.Blacklist, 31), (c.Action, c.Code));
+    }
+}
+
+public sealed class BlacklistStoreTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateTempSubdirectory("bl").FullName;
+    public void Dispose() => Directory.Delete(_dir, true);
+
+    [Fact]
+    public void AddListRemove()
+    {
+        var db = new AgentDb(Path.Combine(_dir, "agent.db"), TimeProvider.System);
+        Assert.True(db.Blacklist("393331234567", "393331234567@c.us", "auto-spam", "spam", "Vinci un iPhone!"));
+        Assert.False(db.Blacklist("393331234567", null, "owner", null, null));
+        Assert.True(db.IsBlacklisted("393331234567"));
+        Assert.Equal("auto-spam", Assert.Single(db.BlacklistEntries()).Source);
+        Assert.Empty(db.BlacklistEntries(DateTimeOffset.UtcNow.AddMinutes(1)));
+        Assert.True(db.Unblacklist("393331234567"));
+        Assert.False(db.IsBlacklisted("393331234567"));
+        Assert.False(db.Unblacklist("393331234567"));
+    }
+}
