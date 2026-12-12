@@ -89,10 +89,10 @@ public sealed partial class OwnerGate
                     _held = null;
                     if (held is not null)
                     {
-                        await Say($"🔓 Giusta. Sessione aperta fino alle {Local(r.ExpiresAt!.Value)}: procedo con la tua richiesta.");
+                        await Say("🔓 Giusta: procedo con la tua richiesta.");
                         return new(GateStep.Resume, held);
                     }
-                    await Say($"🔓 Sessione aperta fino alle {Local(r.ExpiresAt!.Value)}. Scrivi «esci» per chiuderla prima.");
+                    await Say("🔓 Sessione aperta. Scrivi «esci» per chiuderla.");
                     break;
                 case AuthResult.WrongCode:
                 case AuthResult.Replayed:

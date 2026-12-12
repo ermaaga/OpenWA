@@ -1241,7 +1241,7 @@ public sealed partial class TriageService
                "• togli dalla blacklist <numero>; blacklist — elenco dei bloccati\n" +
                "• flussi — i flussi n8n che puoi avviare; flusso <nome> [testo] — lo avvio (con codice)\n" +
                "• N12 <risposta> — rispondi a una domanda di n8n (o cita il messaggio)\n" +
-               "🔐 Senza parola magica: questi comandi e i promemoria. Comandi del telefono e Claude: ti chiedo la parola magica, valida 4 ore.";
+               "🔐 Senza parola magica: questi comandi e i promemoria. Comandi del telefono e Claude: ti chiedo la parola magica.";
     }
 
     // ------------------------------------------------------------------ helpers
