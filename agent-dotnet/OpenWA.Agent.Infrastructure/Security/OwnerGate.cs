@@ -99,7 +99,7 @@ public sealed partial class OwnerGate
                     var replay = r.Result == AuthResult.Replayed;
                     await _audit.LogAsync("owner", "auth.fail", replay ? "Codice MFA già usato" : "Codice MFA sbagliato",
                         new { reason = replay ? "replayed" : "wrong", failures_left = r.FailuresLeft }, "denied");
-                    await Say((replay ? "❌ Codice già usato: aspetta il prossimo di Authy." : "❌ Parola magica sbagliata.") +
+                    await Say((replay ? "❌ Parola magica già usata: aspetta la prossima." : "❌ Parola magica sbagliata.") +
                               $" Tentativi rimasti: {r.FailuresLeft}.");
                     break;
                 case AuthResult.LockedOut:
@@ -110,7 +110,7 @@ public sealed partial class OwnerGate
                     break;
                 case AuthResult.NotConfigured:
                     await _audit.LogAsync("owner", "auth.not_configured", "Codice MFA ricevuto ma MFA non configurato", outcome: "error");
-                    await Say("⚠️ MFA non configurato sul telefono: configuralo dalla dashboard (MFA · Authy).");
+                    await Say("⚠️ MFA non configurato sul telefono: configuralo dalla dashboard (MFA).");
                     break;
             }
             return new(GateStep.Handled);
@@ -153,7 +153,7 @@ public sealed partial class OwnerGate
         if (!_auth.IsConfigured)
         {
             await _audit.LogAsync("owner", "auth.not_configured", "Richiesta protetta rifiutata: MFA non configurato", outcome: "denied");
-            await Say("⚠️ MFA non configurato sul telefono: configuralo dalla dashboard (MFA · Authy).");
+            await Say("⚠️ MFA non configurato sul telefono: configuralo dalla dashboard (MFA).");
             return false;
         }
         if (status.LockedUntil is { } locked)
@@ -164,7 +164,7 @@ public sealed partial class OwnerGate
         }
         _held = new HeldOwnerMessage(payload, voice, _clock.GetUtcNow());
         await _audit.LogAsync("owner", "auth.required", "Richiesta protetta: chiesta la parola magica", outcome: "held");
-        await Say("🔐 Dammi la parola magica (il codice di Authy).");
+        await Say("🔐 Dammi la parola magica.");
         return false;
     }
 

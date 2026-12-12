@@ -119,7 +119,7 @@ public sealed partial class TriageService
             {
                 await _audit.LogAsync("owner", "auth.voice_refused", "Codice MFA detto a voce: non accettato", outcome: "denied");
                 await _whatsApp.SendAsync(session, chatId,
-                    "🔒 Il codice non va detto a voce, qualcuno potrebbe sentirlo: scrivilo, es. auth 123456. Quello che hai detto non lo uso.",
+                    "🔒 La parola magica non va detta a voce, qualcuno potrebbe sentirla: scrivila. Quello che hai detto non lo uso.",
                     s.DryRun, ct);
                 return;
             }
@@ -1241,7 +1241,7 @@ public sealed partial class TriageService
                "• togli dalla blacklist <numero>; blacklist — elenco dei bloccati\n" +
                "• flussi — i flussi n8n che puoi avviare; flusso <nome> [testo] — lo avvio (con codice)\n" +
                "• N12 <risposta> — rispondi a una domanda di n8n (o cita il messaggio)\n" +
-               "🔐 Senza codice: questi comandi e i promemoria. Comandi del telefono e Claude: ti chiedo la parola magica (codice di Authy), valida 4 ore.";
+               "🔐 Senza parola magica: questi comandi e i promemoria. Comandi del telefono e Claude: ti chiedo la parola magica, valida 4 ore.";
     }
 
     // ------------------------------------------------------------------ helpers
