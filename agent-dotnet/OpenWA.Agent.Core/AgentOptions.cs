@@ -26,6 +26,8 @@ public class AgentOptions
     public MediaOptions Media { get; set; } = new();
     /// <summary>Claude Code for free requests of the owner. Empty Bin or missing key = off.</summary>
     public ClaudeOptions Claude { get; set; } = new();
+    /// <summary>n8n on the phone: its flows notify and ask the owner through the agent, the owner starts them from WhatsApp.</summary>
+    public N8nOptions N8n { get; set; } = new();
     public string LlmEndpoint { get; set; } = "https://integrate.api.nvidia.com/v1"; // For NVIDIA or OpenAI compatible
 }
 
@@ -65,4 +67,15 @@ public class ClaudeOptions
     public int MaxTurns { get; set; } = 40;
     /// <summary>Folders and files never readable by Claude, even with the owner's yes (keys, databases, tokens).</summary>
     public List<string> Protected { get; set; } = new();
+}
+
+public class N8nOptions
+{
+    public string Url { get; set; } = "http://127.0.0.1:5678";
+    /// <summary>Token n8n sends in X-N8n-Token to /n8n/notify. Created (600) by the agent if missing. Empty = bridge off.</summary>
+    public string TokenFile { get; set; } = string.Empty;
+    /// <summary>n8n's SQLite database, read only, to list the flows the owner can start. Empty = no list.</summary>
+    public string Database { get; set; } = string.Empty;
+    /// <summary>Webhook paths of the flows the owner can start begin with this ("alterego-eco" -> «flusso eco»).</summary>
+    public string Prefix { get; set; } = "alterego-";
 }

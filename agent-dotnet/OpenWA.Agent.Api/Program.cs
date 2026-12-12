@@ -30,6 +30,22 @@ app.MapPost("/claude/hook", async (HttpRequest request, OpenWA.Agent.Infrastruct
     return Results.Json(await claude.HookAsync(doc.RootElement, ct));
 });
 
+// n8n → owner: a flow sends a notice or a question (token in X-N8n-Token, read by n8n from its file).
+app.MapPost("/n8n/notify", async (HttpRequest request, OpenWA.Agent.Infrastructure.N8n.N8nBridge n8n, CancellationToken ct) =>
+{
+    if (!n8n.CheckToken(request.Headers["X-N8n-Token"].ToString())) return Results.Json(new { ok = false, error = "token mancante o sbagliato" }, statusCode: 403);
+    if (request.ContentLength > 64_000) return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+    JsonDocument doc;
+    try { doc = await JsonDocument.ParseAsync(request.Body, cancellationToken: ct); }
+    catch (JsonException) { return Results.Json(new { ok = false, error = "JSON non valido" }, statusCode: 400); }
+    using (doc)
+    {
+        var (status, body) = await n8n.NotifyAsync(doc.RootElement, ct);
+        return Results.Json(body, statusCode: status);
+    }
+});
+app.Services.GetRequiredService<OpenWA.Agent.Infrastructure.N8n.N8nBridge>().EnsureToken();
+
 var unsignedWarned = false;
 
 app.MapPost("/webhook", async (HttpRequest request, IAgentOrchestrator orchestrator, TriageService triage, AuditLog audit,

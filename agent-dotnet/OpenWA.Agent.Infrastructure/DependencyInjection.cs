@@ -61,6 +61,7 @@ public static class DependencyInjection
         services.AddSingleton<OpenWA.Agent.Infrastructure.Reminders.ReminderService>();
         services.AddSingleton<GitHubIssues>();
         services.AddSingleton<OpenWA.Agent.Infrastructure.Claude.ClaudeBridge>();
+        services.AddSingleton<OpenWA.Agent.Infrastructure.N8n.N8nBridge>();
         services.AddSingleton<TriageService>();
         services.AddHttpClient("GitHub", client =>
         {

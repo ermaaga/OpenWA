@@ -40,14 +40,16 @@ public sealed partial class TriageService
     private readonly ReminderService _reminders;
     private readonly AgentDb _db;
     private readonly OpenWA.Agent.Infrastructure.Claude.ClaudeBridge _claude;
+    private readonly OpenWA.Agent.Infrastructure.N8n.N8nBridge _n8n;
     private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
     public TriageService(Kernel kernel, TriageStore store, TriageSettingsProvider settings, WhatsAppSender whatsApp,
         GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, OwnerConsole console, DashboardClient dashboard,
         MediaService media, ReminderService reminders, AgentDb db, OpenWA.Agent.Infrastructure.Claude.ClaudeBridge claude,
-        AuditLog audit, ILogger<TriageService> logger)
+        OpenWA.Agent.Infrastructure.N8n.N8nBridge n8n, AuditLog audit, ILogger<TriageService> logger)
     {
+        _n8n = n8n;
         _claude = claude;
         _db = db;
         _reminders = reminders;
@@ -119,6 +121,8 @@ public sealed partial class TriageService
                     s.DryRun, ct);
                 return;
             }
+            // Where proactive messages (n8n, alerts) go: the session the owner last wrote on.
+            if (_db.Get("owner_session") != session) _db.Set("owner_session", session);
             var gate = await _gate.HandleAsync(session, chatId, MessageText(payload), s, ct);
             if (gate.Step == GateStep.Handled) return;
             if (gate.Held is { } held)
@@ -684,6 +688,18 @@ public sealed partial class TriageService
             if (cc != OpenWA.Agent.Infrastructure.Claude.ClaudeBridge.Command.Stop && !await elevate()) return;
             if (await _claude.TryHandleCommandAsync(session, ownerChat, text, voice, Say)) return;
         }
+        // n8n: answers to its questions («N12 pubblica», no code needed), «flussi», «flusso eco …» (needs the code)
+        if (await _n8n.TryHandleAnswerAsync(text, payload.QuotedMessage?.Body, Say, ct)) return;
+        switch (OpenWA.Agent.Infrastructure.N8n.N8nBridge.ParseCommand(text))
+        {
+            case (OpenWA.Agent.Infrastructure.N8n.N8nBridge.Command.List, _, _):
+                await Say(_n8n.FlowsText());
+                return;
+            case (OpenWA.Agent.Infrastructure.N8n.N8nBridge.Command.Run, var flow, var flowText):
+                if (!await elevate()) return;
+                await _n8n.RunAsync(flow!, flowText, Say, ct);
+                return;
+        }
         // reminders: list, cancel, snooze, or a request whose time is written in a common way
         if (await _reminders.TryHandleAsync(session, ownerChat, text, voice, Say)) return;
 
@@ -1157,6 +1173,8 @@ public sealed partial class TriageService
                "• progetti — elenco; progetto <nome> repo utente/repository — dove vanno le issue\n" +
                "• #12 blacklist / blacklist <numero> — blocco il contatto (chi manda spam ci finisce da solo)\n" +
                "• togli dalla blacklist <numero>; blacklist — elenco dei bloccati\n" +
+               "• flussi — i flussi n8n che puoi avviare; flusso <nome> [testo] — lo avvio (con codice)\n" +
+               "• N12 <risposta> — rispondi a una domanda di n8n (o cita il messaggio)\n" +
                "🔐 Senza codice: questi comandi e i promemoria. Comandi del telefono e Claude: ti chiedo la parola magica (codice di Authy), valida 4 ore.";
     }
 

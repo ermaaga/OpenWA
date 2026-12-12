@@ -11,6 +11,9 @@ public sealed record InboxItem(long Id, string Session, string ChatId, string? M
 /// <param name="Ours">False for software the owner said is not one of his projects (asked once).</param>
 public sealed record Project(long Id, string Name, bool Ours, string? Repo);
 
+public sealed record N8nQuestion(long Code, DateTimeOffset CreatedAt, string Source, string? Qid, string Text, List<string>? Options,
+    string Callback, string Status);
+
 public sealed record BlacklistEntry(string Number, DateTimeOffset AddedAt, string Source, string? Reason, string? Sample);
 
 public sealed record Reminder(long Id, string Session, string ChatId, string Text, DateTimeOffset DueAt, string? Repeat, bool Voice,
@@ -135,6 +138,24 @@ public sealed class AgentDb
                           sample TEXT                               -- the message that caused it, shortened
                         );
                         PRAGMA user_version = 3;
+                        """);
+                }
+                if (version < 4)
+                {
+                    Exec(con, """
+                        CREATE TABLE IF NOT EXISTS n8n_questions (
+                          code INTEGER PRIMARY KEY AUTOINCREMENT,
+                          created_at TEXT NOT NULL,
+                          source TEXT NOT NULL,                     -- the flow, as it calls itself
+                          qid TEXT,                                 -- the flow's own id, sent back with the answer
+                          text TEXT NOT NULL,
+                          options TEXT,                             -- JSON array, null = free answer
+                          callback TEXT NOT NULL,                   -- n8n webhook the answer goes to
+                          status TEXT NOT NULL DEFAULT 'open',      -- open | answered | expired
+                          answer TEXT,
+                          answered_at TEXT
+                        );
+                        PRAGMA user_version = 4;
                         """);
                 }
             }
@@ -391,6 +412,63 @@ public sealed class AgentDb
             list.Add(new(r.GetString(0), ParseIso(r.GetString(1)), r.GetString(2),
                 r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4)));
         return list;
+    }
+
+    // ------------------------------------------------------------------ n8n questions
+
+    public long AddN8nQuestion(string source, string? qid, string text, IReadOnlyList<string>? options, string callback)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, """
+            INSERT INTO n8n_questions (created_at, source, qid, text, options, callback) VALUES ($t, $s, $q, $x, $o, $c);
+            SELECT last_insert_rowid();
+            """, ("$t", Now), ("$s", source), ("$q", qid), ("$x", text),
+            ("$o", options is null ? null : System.Text.Json.JsonSerializer.Serialize(options)), ("$c", callback));
+        return Convert.ToInt64(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    public N8nQuestion? GetN8nQuestion(long code)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT code, created_at, source, qid, text, options, callback, status FROM n8n_questions WHERE code = $c", ("$c", code));
+        using var r = cmd.ExecuteReader();
+        if (!r.Read()) return null;
+        return new(r.GetInt64(0), ParseIso(r.GetString(1)), r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3), r.GetString(4),
+            r.IsDBNull(5) ? null : System.Text.Json.JsonSerializer.Deserialize<List<string>>(r.GetString(5)), r.GetString(6), r.GetString(7));
+    }
+
+    public IReadOnlyList<long> OpenN8nQuestions()
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT code FROM n8n_questions WHERE status = 'open' ORDER BY code DESC");
+        using var r = cmd.ExecuteReader();
+        var list = new List<long>();
+        while (r.Read()) list.Add(r.GetInt64(0));
+        return list;
+    }
+
+    /// <summary>Marks an open question answered; false if it was not open any more.</summary>
+    public bool AnswerN8nQuestion(long code, string answer)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "UPDATE n8n_questions SET status = 'answered', answer = $a, answered_at = $t WHERE code = $c AND status = 'open'",
+            ("$a", answer), ("$t", Now), ("$c", code));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    public void ReopenN8nQuestion(long code)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "UPDATE n8n_questions SET status = 'open', answer = NULL, answered_at = NULL WHERE code = $c", ("$c", code));
+        cmd.ExecuteNonQuery();
+    }
+
+    public int ExpireN8nQuestions(TimeSpan maxAge)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "UPDATE n8n_questions SET status = 'expired' WHERE status = 'open' AND created_at < $t",
+            ("$t", Iso(_clock.GetUtcNow() - maxAge)));
+        return cmd.ExecuteNonQuery();
     }
 
     // ------------------------------------------------------------------ settings kept across restarts
