@@ -39,13 +39,16 @@ public sealed partial class TriageService
     private readonly MediaService _media;
     private readonly ReminderService _reminders;
     private readonly AgentDb _db;
+    private readonly OpenWA.Agent.Infrastructure.Claude.ClaudeBridge _claude;
     private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
     public TriageService(Kernel kernel, TriageStore store, TriageSettingsProvider settings, WhatsAppSender whatsApp,
         GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, OwnerConsole console, DashboardClient dashboard,
-        MediaService media, ReminderService reminders, AgentDb db, AuditLog audit, ILogger<TriageService> logger)
+        MediaService media, ReminderService reminders, AgentDb db, OpenWA.Agent.Infrastructure.Claude.ClaudeBridge claude,
+        AuditLog audit, ILogger<TriageService> logger)
     {
+        _claude = claude;
         _db = db;
         _reminders = reminders;
         _media = media;
@@ -633,8 +636,12 @@ public sealed partial class TriageService
             await _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
         }
 
+        // 0: "sì"/"no" to an action Claude is waiting for
+        if (await _claude.TryHandleReplyAsync(text, Say)) return;
         // 1-2: answer to a pending confirmation, or a fixed phone command written in full
         if (await _console.TryHandleAsync(text, Say, ct)) return;
+        // "claude: …", "claude stop", "claude nuova", "claude stato"
+        if (await _claude.TryHandleCommandAsync(session, ownerChat, text, voice, Say)) return;
         // reminders: list, cancel, snooze, or a request whose time is written in a common way
         if (await _reminders.TryHandleAsync(session, ownerChat, text, voice, Say)) return;
 
@@ -668,7 +675,7 @@ public sealed partial class TriageService
                             (r.Status == TriageStatus.Collecting ? " (in arrivo)" : ""))) + DiscardedFooter(await _store.ReadAsync()));
                     return;
                 case OwnerAction.Help:
-                    await Say(HelpText(s) + "\n\n" + OwnerConsole.HelpText + "\n\n" + ReminderService.HelpText);
+                    await Say(HelpText(s) + "\n\n" + OwnerConsole.HelpText + "\n\n" + ReminderService.HelpText + "\n\n" + OpenWA.Agent.Infrastructure.Claude.ClaudeBridge.HelpText);
                     return;
                 case OwnerAction.Remind when cmd.Reminder is { } reminder:
                     await _reminders.CreateAsync(session, ownerChat, reminder, voice, "llm", Say);
@@ -680,7 +687,7 @@ public sealed partial class TriageService
                     await _console.RunAsync(cmd.System!, "llm", Say, ct);
                     return;
                 case OwnerAction.Claude:
-                    await Say("🧠 Questa richiesta andrà a Claude, che collego nella prossima fase: per ora non posso eseguirla.");
+                    await _claude.SubmitAsync(new OpenWA.Agent.Infrastructure.Claude.ClaudeJob(session, ownerChat, text, voice), Say);
                     return;
                 case OwnerAction.Discarded:
                     await Say(DiscardedText(await _store.ReadAsync()));

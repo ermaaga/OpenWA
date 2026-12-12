@@ -16,10 +16,19 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddAgentInfrastructure(builder.Configuration);
 builder.Services.AddHostedService<TriageWorker>();
 builder.Services.AddHostedService<InboxWorker>();
+builder.Services.AddHostedService<ClaudeWorker>();
 
 var app = builder.Build();
 
 app.MapGet("/", () => Results.Ok(new { status = "ok", model = builder.Configuration["Agent:ModelId"] }));
+
+// Claude's PreToolUse hook: only a Claude started by this agent knows the token (in its environment).
+app.MapPost("/claude/hook", async (HttpRequest request, OpenWA.Agent.Infrastructure.Claude.ClaudeBridge claude, CancellationToken ct) =>
+{
+    if (!claude.CheckToken(request.Headers["X-Bridge-Token"].ToString())) return Results.StatusCode(StatusCodes.Status403Forbidden);
+    using var doc = await JsonDocument.ParseAsync(request.Body, cancellationToken: ct);
+    return Results.Json(await claude.HookAsync(doc.RootElement, ct));
+});
 
 var unsignedWarned = false;
 

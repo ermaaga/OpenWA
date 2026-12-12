@@ -24,6 +24,8 @@ public class AgentOptions
     public string AgentDb { get; set; } = "agent.db";
     /// <summary>Voice notes and images. Empty paths switch the feature off.</summary>
     public MediaOptions Media { get; set; } = new();
+    /// <summary>Claude Code for free requests of the owner. Empty Bin or missing key = off.</summary>
+    public ClaudeOptions Claude { get; set; } = new();
     public string LlmEndpoint { get; set; } = "https://integrate.api.nvidia.com/v1"; // For NVIDIA or OpenAI compatible
 }
 
@@ -44,4 +46,23 @@ public class MediaOptions
     public int MaxVoiceSeconds { get; set; } = 300;
     /// <summary>Longest answer read aloud, in characters; longer answers are sent as text.</summary>
     public int MaxSpokenChars { get; set; } = 400;
+}
+
+public class ClaudeOptions
+{
+    public string Bin { get; set; } = "claude";
+    /// <summary>OAuth token from `claude setup-token` (600). Read at every run, never logged.</summary>
+    public string KeyFile { get; set; } = string.Empty;
+    /// <summary>Clean HOME for Claude: its settings (the hook) and conversations, nothing of the user's own.</summary>
+    public string Home { get; set; } = string.Empty;
+    /// <summary>Claude's working folder: files written here need no confirmation.</summary>
+    public string WorkDir { get; set; } = string.Empty;
+    public string Model { get; set; } = "sonnet";
+    /// <summary>The agent's own address, called by the hook for every tool Claude wants to use.</summary>
+    public string HookUrl { get; set; } = "http://127.0.0.1:8090/claude/hook";
+    public int TaskTimeoutMinutes { get; set; } = 20;
+    public int ApprovalMinutes { get; set; } = 10;
+    public int MaxTurns { get; set; } = 40;
+    /// <summary>Folders and files never readable by Claude, even with the owner's yes (keys, databases, tokens).</summary>
+    public List<string> Protected { get; set; } = new();
 }
