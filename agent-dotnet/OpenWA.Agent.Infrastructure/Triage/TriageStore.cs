@@ -57,8 +57,29 @@ public sealed class TriageRequest
     public string? Outcome { get; set; }
     public string? IssueUrl { get; set; }
 
+    // Intake: what was understood before the summary (see Intake)
+    /// <summary>Enough is known: acknowledged and summarised to the owner.</summary>
+    public bool Ready { get; set; }
+    public string? ReadyReason { get; set; }
+    public int QuestionsAsked { get; set; }
+    public bool AskedSoftware { get; set; }
+    /// <summary>Our questions to the person (kept apart from the person's messages).</summary>
+    public List<TriageMessage> Questions { get; set; } = new();
+    public DateTimeOffset? AwaitingSince { get; set; }
+    /// <summary>Messages already assessed: a new one triggers another assessment.</summary>
+    public int AssessedCount { get; set; }
+    public string? Project { get; set; }
+    public string? ProjectSource { get; set; }
+    /// <summary>The software as the person named it (may not be one of our projects).</summary>
+    public string? Software { get; set; }
+    public string? Urgency { get; set; }
+
     [JsonIgnore]
     public DateTimeOffset LastMessageAt => Messages.Count > 0 ? Messages[^1].At : CreatedAt;
+
+    /// <summary>Requests from before the intake (already acknowledged or summarised) count as ready.</summary>
+    [JsonIgnore]
+    public bool IsReady => Ready || AckSent || NotifiedAt is not null;
 }
 
 public sealed class TriageState

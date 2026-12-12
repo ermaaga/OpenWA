@@ -22,6 +22,10 @@ public enum OwnerAction
     System,
     /// <summary>A free request that needs reasoning: it goes to Claude.</summary>
     Claude,
+    /// <summary>Which project a request is about: "sì" (the software named is ours), "no", or a name. Also "X repo owner/name".</summary>
+    Project,
+    /// <summary>List of the projects.</summary>
+    Projects,
     /// <summary>A reminder the regex parser did not understand; the model's date is in <see cref="OwnerCommand.Reminder"/>.</summary>
     Remind,
 }
@@ -63,6 +67,12 @@ public static partial class OwnerCommandParser
     [GeneratedRegex(@"^(?:ignora|chiudi|archivia|lascia\s+stare)\b", RegexOptions.IgnoreCase)]
     private static partial Regex IgnoreRx();
 
+    [GeneratedRegex(@"^(?:i\s+)?(?:miei\s+|nostri\s+)?progetti\s*\??\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex ProjectsRx();
+
+    [GeneratedRegex(@"^progetto\b[\s:.\-–]*(.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex ProjectRx();
+
     public static OwnerCommand Parse(string text, string? quotedBody)
     {
         text = (text ?? string.Empty).Trim();
@@ -89,6 +99,8 @@ public static partial class OwnerCommandParser
         if (SplitRx().Match(rest) is { Success: true } split)
             return new(OwnerAction.Split, code, split.Groups[1].Success ? split.Groups[1].Value : null);
         if (IgnoreRx().IsMatch(rest)) return new(OwnerAction.Ignore, code, null);
+        if (ProjectsRx().IsMatch(rest)) return new(OwnerAction.Projects, code, null);
+        if (ProjectRx().Match(rest) is { Success: true } project) return new(OwnerAction.Project, code, project.Groups[1].Value.Trim().TrimEnd('.', '!'));
         return new(OwnerAction.Unknown, code, rest);
     }
 

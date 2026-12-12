@@ -8,12 +8,16 @@ namespace OpenWA.Agent.Infrastructure.Storage;
 public sealed record InboxItem(long Id, string Session, string ChatId, string? MessageId, bool IsOwner, string Payload, int Attempts,
     string ReceivedAt);
 
+/// <param name="Ours">False for software the owner said is not one of his projects (asked once).</param>
+public sealed record Project(long Id, string Name, bool Ours, string? Repo);
+
 public sealed record Reminder(long Id, string Session, string ChatId, string Text, DateTimeOffset DueAt, string? Repeat, bool Voice,
     string Status, int SentCount, DateTimeOffset? LastSentAt);
 
 /// <summary>
 /// The agent's working data in SQLite (agent.db, separate from the append-only audit):
-/// the inbox, so no message is lost when the agent restarts, and the owner's reminders.
+/// the inbox, so no message is lost when the agent restarts, the owner's reminders, the projects and which
+/// contacts ask about them.
 /// Times are stored as UTC text in the audit format, so they compare correctly as strings.
 /// </summary>
 public sealed class AgentDb
@@ -93,6 +97,28 @@ public sealed class AgentDb
                         );
                         CREATE INDEX IF NOT EXISTS reminders_due ON reminders(status, due_at);
                         PRAGMA user_version = 1;
+                        """);
+                }
+                if (version < 2)
+                {
+                    Exec(con, """
+                        CREATE TABLE IF NOT EXISTS projects (
+                          id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                          ours INTEGER NOT NULL DEFAULT 1,          -- 0 = software of others (asked once, not ours)
+                          repo TEXT,                                -- owner/repo on GitHub
+                          created_at TEXT NOT NULL,
+                          source TEXT                               -- settings, owner, ...
+                        );
+                        CREATE TABLE IF NOT EXISTS contact_projects (
+                          chat_id TEXT NOT NULL,
+                          project_id INTEGER NOT NULL REFERENCES projects(id),
+                          created_at TEXT NOT NULL,
+                          source TEXT,
+                          PRIMARY KEY (chat_id, project_id)
+                        );
+                        CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                        PRAGMA user_version = 2;
                         """);
                 }
             }
@@ -234,6 +260,96 @@ public sealed class AgentDb
         using var con = Open();
         using var cmd = Cmd(con, "SELECT COUNT(*) FROM inbox WHERE status IN ('pending', 'processing')");
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    // ------------------------------------------------------------------ projects
+
+    private static Project ReadProject(SqliteDataReader r) =>
+        new(r.GetInt64(0), r.GetString(1), r.GetInt64(2) == 1, r.IsDBNull(3) ? null : r.GetString(3));
+
+    public IReadOnlyList<Project> Projects()
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT id, name, ours, repo FROM projects ORDER BY ours DESC, name");
+        using var r = cmd.ExecuteReader();
+        var list = new List<Project>();
+        while (r.Read()) list.Add(ReadProject(r));
+        return list;
+    }
+
+    public Project? FindProject(string name)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT id, name, ours, repo FROM projects WHERE name = $n COLLATE NOCASE", ("$n", name.Trim()));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? ReadProject(r) : null;
+    }
+
+    /// <summary>Adds a project, or updates whether it is ours if it exists. Returns it.</summary>
+    public Project UpsertProject(string name, bool ours, string? repo, string source)
+    {
+        using (var con = Open())
+        using (var cmd = Cmd(con, """
+            INSERT INTO projects (name, ours, repo, created_at, source) VALUES ($n, $o, $r, $t, $s)
+            ON CONFLICT(name) DO UPDATE SET ours = excluded.ours, repo = COALESCE(excluded.repo, projects.repo)
+            """, ("$n", name.Trim()), ("$o", ours ? 1 : 0), ("$r", repo), ("$t", Now), ("$s", source)))
+        {
+            cmd.ExecuteNonQuery();
+        }
+        return FindProject(name)!;
+    }
+
+    public bool SetProjectRepo(string name, string repo)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "UPDATE projects SET repo = $r WHERE name = $n COLLATE NOCASE", ("$r", repo), ("$n", name.Trim()));
+        return cmd.ExecuteNonQuery() == 1;
+    }
+
+    /// <summary>Our projects this contact has asked about before.</summary>
+    public IReadOnlyList<Project> ContactProjects(string chatId)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, """
+            SELECT p.id, p.name, p.ours, p.repo FROM contact_projects c JOIN projects p ON p.id = c.project_id
+            WHERE c.chat_id = $c AND p.ours = 1 ORDER BY c.created_at DESC
+            """, ("$c", chatId));
+        using var r = cmd.ExecuteReader();
+        var list = new List<Project>();
+        while (r.Read()) list.Add(ReadProject(r));
+        return list;
+    }
+
+    public void LinkContact(string chatId, long projectId, string source)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "INSERT INTO contact_projects (chat_id, project_id, created_at, source) VALUES ($c, $p, $t, $s) ON CONFLICT DO NOTHING",
+            ("$c", chatId), ("$p", projectId), ("$t", Now), ("$s", source));
+        cmd.ExecuteNonQuery();
+    }
+
+    public int ContactCount(long projectId)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT COUNT(*) FROM contact_projects WHERE project_id = $p", ("$p", projectId));
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    // ------------------------------------------------------------------ settings kept across restarts
+
+    public string? Get(string key)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT value FROM kv WHERE key = $k", ("$k", key));
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public void Set(string key, string value)
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "INSERT INTO kv (key, value) VALUES ($k, $v) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("$k", key), ("$v", value));
+        cmd.ExecuteNonQuery();
     }
 
     // ------------------------------------------------------------------ reminders
