@@ -414,6 +414,14 @@ public sealed class AgentDb
         return list;
     }
 
+    /// <summary>The WhatsApp session of the owner's latest message: where proactive messages go if nothing better is known.</summary>
+    public string? LastSession()
+    {
+        using var con = Open();
+        using var cmd = Cmd(con, "SELECT session FROM inbox WHERE is_owner = 1 ORDER BY id DESC LIMIT 1");
+        return cmd.ExecuteScalar() as string;
+    }
+
     // ------------------------------------------------------------------ n8n questions
 
     public long AddN8nQuestion(string source, string? qid, string text, IReadOnlyList<string>? options, string callback)

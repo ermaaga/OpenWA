@@ -119,7 +119,7 @@ public sealed partial class N8nBridge
         var (req, error) = ParseNotify(body, _o.Url);
         if (req is null) return (400, new { ok = false, error });
         var s = _settings.Get();
-        var session = _db.Get("owner_session");
+        var session = _db.Get("owner_session") is { Length: > 0 } os ? os : _db.LastSession();
         if (string.IsNullOrEmpty(session) || string.IsNullOrWhiteSpace(s.Owner))
             return (503, new { ok = false, error = "il titolare non ha ancora scritto all'alter ego: sessione WhatsApp sconosciuta" });
 
