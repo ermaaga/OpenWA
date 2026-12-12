@@ -32,6 +32,8 @@ public enum OwnerAction
     Unblacklist,
     /// <summary>List of the blacklisted numbers.</summary>
     BlacklistList,
+    /// <summary>Not a command: the model answers the owner itself (greetings, thanks, simple questions). Text = the answer.</summary>
+    Chat,
     /// <summary>A reminder the regex parser did not understand; the model's date is in <see cref="OwnerCommand.Reminder"/>.</summary>
     Remind,
 }

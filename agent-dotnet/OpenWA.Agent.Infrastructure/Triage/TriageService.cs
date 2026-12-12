@@ -41,14 +41,16 @@ public sealed partial class TriageService
     private readonly AgentDb _db;
     private readonly OpenWA.Agent.Infrastructure.Claude.ClaudeBridge _claude;
     private readonly OpenWA.Agent.Infrastructure.N8n.N8nBridge _n8n;
+    private readonly OpenWA.Agent.Infrastructure.Llm.LlmClient _llm;
     private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
     public TriageService(Kernel kernel, TriageStore store, TriageSettingsProvider settings, WhatsAppSender whatsApp,
         GitHubIssues gitHub, SystemPromptProvider prompts, OwnerGate gate, OwnerConsole console, DashboardClient dashboard,
         MediaService media, ReminderService reminders, AgentDb db, OpenWA.Agent.Infrastructure.Claude.ClaudeBridge claude,
-        OpenWA.Agent.Infrastructure.N8n.N8nBridge n8n, AuditLog audit, ILogger<TriageService> logger)
+        OpenWA.Agent.Infrastructure.N8n.N8nBridge n8n, OpenWA.Agent.Infrastructure.Llm.LlmClient llm, AuditLog audit, ILogger<TriageService> logger)
     {
+        _llm = llm;
         _n8n = n8n;
         _claude = claude;
         _db = db;
@@ -690,6 +692,13 @@ public sealed partial class TriageService
         }
         // n8n: answers to its questions («N12 pubblica», no code needed), «flussi», «flusso eco …» (needs the code)
         if (await _n8n.TryHandleAnswerAsync(text, payload.QuotedMessage?.Body, Say, ct)) return;
+        if (LogAloneRx().IsMatch(text))
+        {
+            IReadOnlyList<string> names;
+            try { names = await _dashboard.ServiceNamesAsync(ct); } catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { names = []; }
+            await Say("Di quale servizio vuoi il log? " + (names.Count > 0 ? string.Join(", ", names) : "agent, openwa, n8n…") + ". Es. «log openwa».");
+            return;
+        }
         switch (OpenWA.Agent.Infrastructure.N8n.N8nBridge.ParseCommand(text))
         {
             case (OpenWA.Agent.Infrastructure.N8n.N8nBridge.Command.List, _, _):
@@ -708,9 +717,11 @@ public sealed partial class TriageService
         var open = (await _store.ReadAsync()).Requests.Where(r => r.Status != TriageStatus.Closed).OrderBy(r => r.Code).ToList();
         _logger.LogInformation("Triage: owner command {Action} (code {Code})", cmd.Action, cmd.Code);
 
+        // A request the owner pointed at (#code or quoted summary): only then may the model act on one.
+        var explicitCode = cmd.Code;
         if (cmd.Action == OwnerAction.Unknown)
         {
-            cmd = await InterpretAsync(cmd, text, open, ct);
+            cmd = await InterpretAsync(cmd, text, open, ownerChat, ct);
             await _audit.LogAsync("agent", "route.decision", $"Interpretato dal modello: {cmd.Action}",
                 new { source = "llm", action = cmd.Action.ToString(), code = cmd.Code, system = cmd.System?.ToString() },
                 cmd.Action == OwnerAction.Unknown ? "none" : "ok");
@@ -766,9 +777,28 @@ public sealed partial class TriageService
                 case OwnerAction.Reopen:
                     await ReopenAsync(cmd.Code, Say);
                     return;
-                case OwnerAction.Unknown:
-                    await Say("Non ho capito cosa fare. " + HelpText(s) + "\n\n" + OwnerConsole.HelpText);
+                case OwnerAction.Chat:
+                    await Say(cmd.Text!);
                     return;
+                case OwnerAction.Unknown:
+                    await Say("Non ho capito cosa vuoi che faccia. Scrivi «aiuto» per vedere i comandi.");
+                    return;
+            }
+
+            // The model chose to act on a request the owner did not name: ask instead of doing it.
+            if (explicitCode is null && cmd.Action is OwnerAction.Issue or OwnerAction.Reply or OwnerAction.Ignore or OwnerAction.Split or OwnerAction.Project)
+            {
+                var guess = cmd.Code is { } g ? open.FirstOrDefault(r => r.Code == g) : open.Count == 1 ? open[0] : null;
+                var verb = cmd.Action switch
+                {
+                    OwnerAction.Issue => "issue", OwnerAction.Reply => "rispondi: " + (cmd.Text ?? "…"), OwnerAction.Ignore => "ignora",
+                    OwnerAction.Split => "dividi", _ => "progetto " + (cmd.Text ?? "…"),
+                };
+                await Say(guess is null
+                    ? "A quale richiesta ti riferisci? Scrivi il codice (es. #12) o cita il riepilogo."
+                    : $"Intendi la richiesta #{guess.Code} ({Phone(guess.ChatId)}: «{Truncate(guess.Summary ?? guess.Messages.LastOrDefault()?.Text ?? "", 60)}»)? " +
+                      $"Se sì, scrivi «#{guess.Code} {verb}».");
+                return;
             }
 
             var request = cmd.Code is { } code
@@ -937,7 +967,10 @@ public sealed partial class TriageService
         return (fallbackTitle, fallbackBody);
     }
 
-    private async Task<OwnerCommand> InterpretAsync(OwnerCommand cmd, string text, List<TriageRequest> open, CancellationToken ct)
+    [GeneratedRegex(@"^\s*(?:log|logs|i\s+log)\s*\??\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex LogAloneRx();
+
+    private async Task<OwnerCommand> InterpretAsync(OwnerCommand cmd, string text, List<TriageRequest> open, string ownerChat, CancellationToken ct)
     {
         try
         {
@@ -946,7 +979,7 @@ public sealed partial class TriageService
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException) { services = []; }
             var answer = await CompleteAsync(
                 "Sei l'assistente del titolare. Interpreta il suo messaggio e rispondi SOLO con JSON " +
-                "{\"action\": \"issue|reply|ignore|split|list|discarded|reopen|help|system|claude|remind|project|projects|blacklist|unblacklist|blacklist_list|none\", \"code\": numero o null, \"text\": stringa o null, " +
+                "{\"action\": \"chat|issue|reply|ignore|split|list|discarded|reopen|help|system|claude|remind|project|projects|blacklist|unblacklist|blacklist_list|none\", \"code\": numero o null, \"text\": stringa o null, " +
                 "\"command\": \"status|phone|log|audit|start|stop|restart|space|cleanup\" o null, \"service\": stringa o null, \"lines\": numero o null, " +
                 "\"when\": stringa o null, \"repeat\": stringa o null}. " +
                 $"system: un comando sul telefono-server. command status = stato dei servizi; phone = batteria, temperatura, memoria; log = ultime righe del log di un servizio; " +
@@ -959,8 +992,14 @@ public sealed partial class TriageService
                 "(text = il testo esatto da inviarle); ignore: archiviare la richiesta; split: separare gli ultimi messaggi in una nuova richiesta (text = quanti, se indicato); list: elencare le richieste aperte; discarded: vedere i messaggi archiviati in automatico; reopen: riaprire una richiesta archiviata; " +
                 "project: dire a quale progetto si riferisce una richiesta (text = \"sì\" se il software nominato è nostro, \"no\" se non lo è, altrimenti il nome del progetto); projects: elencare i progetti. " +
                 "blacklist: bloccare un numero o il contatto di una richiesta (text = il numero, se scritto); unblacklist: sbloccarlo; blacklist_list: vedere i numeri bloccati. " +
-                "none: non è un comando. code: il numero della richiesta, se si capisce.",
-                $"Richieste aperte:\n{string.Join("\n", open.Select(r => $"#{r.Code} {Phone(r.ChatId)}: {r.Summary ?? r.Messages.LastOrDefault()?.Text}"))}\n\nMessaggio del titolare: {text}",
+                "chat: il messaggio non chiede un'azione (saluti, ringraziamenti, commenti, conferme, domande semplici a cui sai rispondere senza strumenti): " +
+                "in text scrivi TU la risposta al titolare, in italiano, breve e naturale, coerente con la conversazione recente; non inventare fatti " +
+                "su telefono, servizi o richieste (per quelli ci sono i comandi). " +
+                "none: non capisci cosa vuole. " +
+                "code: il numero della richiesta SOLO se il titolare la indica (scrive il numero o parla chiaramente di quella persona/richiesta); altrimenti null. " +
+                "Un «sì», «ok», «grazie» da soli sono quasi sempre una risposta all'ultimo messaggio della conversazione: guardala prima di decidere.",
+                $"Conversazione recente (dalla più vecchia):\n{await RecentConversationAsync(ownerChat)}\n\n" +
+                $"Richieste aperte:\n{(open.Count == 0 ? "nessuna" : string.Join("\n", open.Select(r => $"#{r.Code} {Phone(r.ChatId)}: {r.Summary ?? r.Messages.LastOrDefault()?.Text}")))}\n\nMessaggio del titolare: {text}",
                 ct);
             if (TryParseJson(answer) is { } json)
             {
@@ -969,6 +1008,7 @@ public sealed partial class TriageService
                 var t = json.TryGetProperty("text", out var tx) && tx.ValueKind == JsonValueKind.String ? tx.GetString() : null;
                 return action switch
                 {
+                    "chat" when !string.IsNullOrWhiteSpace(t) => new(OwnerAction.Chat, null, Truncate(t.Trim(), 1500)),
                     "issue" => new(OwnerAction.Issue, code, t),
                     "reply" => new(OwnerAction.Reply, code, t),
                     "ignore" => new(OwnerAction.Ignore, code, null),
@@ -1002,6 +1042,25 @@ public sealed partial class TriageService
             _logger.LogWarning(ex, "Triage: LLM interpretation of the owner message failed");
         }
         return cmd;
+    }
+
+    /// <summary>The last half hour with the owner (the current message excluded), for the model.</summary>
+    private async Task<string> RecentConversationAsync(string ownerChat)
+    {
+        try
+        {
+            var rows = await _audit.ConversationAsync(ownerChat, DateTimeOffset.UtcNow.AddMinutes(-30), 11);
+            var lines = rows.Take(Math.Max(0, rows.Count - 1))   // the newest is the message being interpreted
+                .Select(r => $"[{TimeZoneInfo.ConvertTime(DateTimeOffset.Parse(r.Ts, CultureInfo.InvariantCulture), ReminderParser.Rome):HH:mm}] " +
+                             $"{(r.FromOwner ? "Titolare" : "Alter ego")}: {Truncate(r.Text.Replace("\n", " / "), 300)}")
+                .ToList();
+            return lines.Count == 0 ? "(nessuna)" : string.Join("\n", lines);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Recent conversation not read: {Error}", ex.Message);
+            return "(non disponibile)";
+        }
     }
 
     /// <summary>
@@ -1180,16 +1239,7 @@ public sealed partial class TriageService
 
     // ------------------------------------------------------------------ helpers
 
-    private async Task<string> CompleteAsync(string system, string user, CancellationToken ct)
-    {
-        var chat = _kernel.GetRequiredService<IChatCompletionService>();
-        var history = new ChatHistory(system);
-        history.AddUserMessage(user);
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(120));
-        var result = await chat.GetChatMessageContentAsync(history, cancellationToken: cts.Token);
-        return ThinkRx().Replace(result.Content ?? string.Empty, string.Empty).Trim();
-    }
+    private Task<string> CompleteAsync(string system, string user, CancellationToken ct) => _llm.CompleteAsync(system, user, ct);
 
     /// <summary>Unwraps answers written as a fake tool call, e.g. send_message(text="..."), and strips quotes.</summary>
     public static string CleanAck(string reply)

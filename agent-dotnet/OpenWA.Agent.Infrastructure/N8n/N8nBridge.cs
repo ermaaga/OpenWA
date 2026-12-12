@@ -148,15 +148,23 @@ public sealed partial class N8nBridge
     private static partial Regex QuotedCodeRx();
 
     /// <summary>The allowed answer the text means (case and accents of the first letters ignored), or null.</summary>
-    public static string? MatchOption(string answer, IReadOnlyList<string>? options)
+    public static string? MatchOption(string answer, IReadOnlyList<string>? options, bool exactOnly = false)
     {
         answer = answer.Trim().TrimEnd('.', '!');
         if (options is null) return answer.Length > 0 ? answer : null;
-        var exact = options.FirstOrDefault(o => o.Equals(answer, StringComparison.OrdinalIgnoreCase));
-        if (exact is not null) return exact;
-        if (answer.Length < 2) return null;
-        var prefix = options.Where(o => o.StartsWith(answer, StringComparison.OrdinalIgnoreCase)).ToList();
+        var a = Fold(answer);
+        var exact = options.FirstOrDefault(o => Fold(o) == a);
+        if (exact is not null || exactOnly) return exact;
+        if (a.Length < 2) return null;
+        var prefix = options.Where(o => Fold(o).StartsWith(a, StringComparison.Ordinal)).ToList();
         return prefix.Count == 1 ? prefix[0] : null;
+    }
+
+    /// <summary>Lower case without accents: «Sì» = «si».</summary>
+    public static string Fold(string s)
+    {
+        var d = s.Trim().ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        return new string(d.Where(c => System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark).ToArray());
     }
 
     /// <summary>«N12 pubblica», or the answer written quoting the question. False if the text is not an answer to n8n.</summary>
@@ -172,6 +180,13 @@ public sealed partial class N8nBridge
         else if (quoted is not null && quoted.StartsWith("📣 n8n", StringComparison.Ordinal) && QuotedCodeRx().Match(quoted) is { Success: true } q)
         {
             code = long.Parse(q.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+            answer = text.Trim();
+        }
+        else if (_db.OpenN8nQuestions() is [var only] && _db.GetN8nQuestion(only) is { Options: { } opts } q1 &&
+                 DateTimeOffset.UtcNow - q1.CreatedAt < TimeSpan.FromHours(12) && MatchOption(text, opts, exactOnly: true) is not null)
+        {
+            // Just «sì» while one question is waiting and «sì» is one of its answers: it is the answer.
+            code = only;
             answer = text.Trim();
         }
         else return false;

@@ -165,6 +165,31 @@ public sealed partial class AuditLog
         return rows;
     }
 
+    /// <summary>The latest messages in and out of one chat since a time, oldest first: the model's short memory.</summary>
+    public async Task<IReadOnlyList<(string Ts, bool FromOwner, string Text)>> ConversationAsync(string chatId, DateTimeOffset since, int count)
+    {
+        var rows = new List<(string, bool, string)>();
+        if (!Enabled || !File.Exists(_path)) return rows;
+        await using var con = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = _path, Mode = SqliteOpenMode.ReadOnly, DefaultTimeout = 10, Pooling = false,
+        }.ToString());
+        await con.OpenAsync();
+        await using var cmd = con.CreateCommand();
+        cmd.CommandText = """
+            SELECT ts, type, summary FROM events
+            WHERE type IN ('message.in', 'message.out') AND json_extract(payload, '$.chat') = $c AND ts >= $s
+            ORDER BY id DESC LIMIT $n
+            """;
+        cmd.Parameters.AddWithValue("$c", chatId);
+        cmd.Parameters.AddWithValue("$s", since.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture));
+        cmd.Parameters.AddWithValue("$n", count);
+        await using var r = await cmd.ExecuteReaderAsync();
+        while (await r.ReadAsync()) rows.Add((r.GetString(0), r.GetString(1) == "message.in", r.GetString(2)));
+        rows.Reverse();
+        return rows;
+    }
+
     public static string Hash(string prev, string ts, string? cid, string actor, string type, string summary,
         string? payload, string? outcome, long? durationMs)
     {

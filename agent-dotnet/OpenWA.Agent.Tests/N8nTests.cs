@@ -46,6 +46,20 @@ public class N8nBridgeTests
     public void Options(string answer, string? expected) =>
         Assert.Equal(expected, N8nBridge.MatchOption(answer, ["Pubblica", "Scarta", "Sposta"]));
 
+    [Theory]
+    [InlineData("si", "sì")]
+    [InlineData("Sì", "sì")]
+    [InlineData("SI!", "sì")]
+    [InlineData("no", "no")]
+    public void Accents_AreIgnored(string answer, string expected) => Assert.Equal(expected, N8nBridge.MatchOption(answer, ["sì", "no"]));
+
+    [Fact]
+    public void ExactOnly_RefusesPrefixes()
+    {
+        Assert.Null(N8nBridge.MatchOption("pub", ["Pubblica", "Scarta"], exactOnly: true));
+        Assert.Equal("Pubblica", N8nBridge.MatchOption("pubblica", ["Pubblica", "Scarta"], exactOnly: true));
+    }
+
     [Fact]
     public void FreeAnswer_WhenNoOptions() => Assert.Equal("domani alle 9", N8nBridge.MatchOption(" domani alle 9 ", null));
 
