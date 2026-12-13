@@ -94,7 +94,8 @@ public sealed partial class OwnerGate
 
         var held = Held;
         var m = AuthRx().Match(text);
-        if (!m.Success && (held is not null || _clock.GetUtcNow() < _codeWantedUntil)) m = BareCodeRx().Match(text);
+        // Six digits alone are always the magic word: otherwise the assistant would read them as a number to act on.
+        if (!m.Success) m = BareCodeRx().Match(text);
         if (!m.Success && AuthAloneRx().IsMatch(text))
         {
             _codeWantedUntil = _clock.GetUtcNow() + TimeSpan.FromMinutes(5);

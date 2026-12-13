@@ -388,11 +388,11 @@ public sealed class OwnerGatePhrasesTests : IDisposable
     }
 
     [Fact]
-    public async Task AuthAlone_WaitsOnlyAFewMinutes()
+    public async Task BareCode_LongAfterAuthAlone_IsStillTheMagicWord()
     {
         await Send("auth");
         _clock.Advance(TimeSpan.FromMinutes(6));
-        Assert.Equal(GateStep.Continue, await Send(Code()));
+        Assert.Equal(GateStep.Handled, await Send(Code()));
     }
 }
 

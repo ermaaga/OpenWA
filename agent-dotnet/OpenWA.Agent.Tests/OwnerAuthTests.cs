@@ -198,15 +198,19 @@ public sealed class OwnerGateTests : IDisposable
     }
 
     [Fact]
-    public async Task BareCode_WithoutHeldRequest_IsNotAGateMessage() =>
-        Assert.Equal(GateStep.Continue, await Send(Code()));
+    public async Task BareCode_WithoutHeldRequest_OpensTheSession()
+    {
+        Assert.Equal(GateStep.Handled, await Send(Code()));
+        Assert.True(await Protected());
+    }
 
     [Fact]
     public async Task HeldRequest_Expires()
     {
         await Protected();
         _clock.Advance(OwnerGate.HoldFor + TimeSpan.FromMinutes(1));
-        Assert.Equal(GateStep.Continue, await Send(Code()));
+        var r = await _gate.HandleAsync("bot", Chat, Code(), _settings, CancellationToken.None);
+        Assert.Null(r.Held);
     }
 
     [Fact]
@@ -233,7 +237,8 @@ public sealed class OwnerGateTests : IDisposable
     {
         await Protected("riavvia grafana");
         Assert.Equal(GateStep.Handled, await Send("no"));
-        Assert.Equal(GateStep.Continue, await Send(Code()));   // bare code: nothing held any more
+        var r = await _gate.HandleAsync("bot", Chat, Code(), _settings, CancellationToken.None);
+        Assert.Null(r.Held);                                   // the code opens the session, nothing held any more
     }
 
     [Fact]
