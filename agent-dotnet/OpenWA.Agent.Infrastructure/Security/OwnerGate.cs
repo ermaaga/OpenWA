@@ -41,6 +41,11 @@ public sealed partial class OwnerGate
     /// <summary>Session and chat the owner last wrote from: where the "session expired" notice goes.</summary>
     private (string Session, string Chat)? _lastOwnerChannel;
     private HeldOwnerMessage? _held;
+    /// <summary>The owner wrote "auth" alone: for a while the bare code is accepted even without a held request.</summary>
+    private DateTimeOffset _codeWantedUntil = DateTimeOffset.MinValue;
+
+    [GeneratedRegex(@"^\s*(?:auth|mfa|login|parola\s+magica)\s*[.!?]?\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex AuthAloneRx();
 
     public OwnerGate(OwnerAuthService auth, WhatsAppSender whatsApp, AuditLog audit, TimeProvider clock, ILogger<OwnerGate> logger)
     {
@@ -58,7 +63,7 @@ public sealed partial class OwnerGate
     [GeneratedRegex(@"^\s*(\d{3})\s?(\d{3})\s*[.!]?\s*$")]
     private static partial Regex BareCodeRx();
 
-    [GeneratedRegex(@"^\s*(?:esci|logout|chiudi\s+(?:la\s+)?sessione)\s*[.!]?\s*$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^\s*(?:esci|logout|(?:chiudi|termina|fine|stop)\s+(?:la\s+)?sessione|sessione\s+(?:finita|chiusa))\s*[.!]?\s*$", RegexOptions.IgnoreCase)]
     private static partial Regex LogoutRx();
 
     [GeneratedRegex(@"^\s*(?:sessione|stato\s+sessione)\s*\??\s*$", RegexOptions.IgnoreCase)]
@@ -77,9 +82,16 @@ public sealed partial class OwnerGate
 
         var held = Held;
         var m = AuthRx().Match(text);
-        if (!m.Success && held is not null) m = BareCodeRx().Match(text);
+        if (!m.Success && (held is not null || _clock.GetUtcNow() < _codeWantedUntil)) m = BareCodeRx().Match(text);
+        if (!m.Success && AuthAloneRx().IsMatch(text))
+        {
+            _codeWantedUntil = _clock.GetUtcNow() + TimeSpan.FromMinutes(5);
+            await Say("🔐 Dammi la parola magica.");
+            return new(GateStep.Handled);
+        }
         if (m.Success)
         {
+            _codeWantedUntil = DateTimeOffset.MinValue;
             var r = await _auth.AuthenticateAsync(m.Groups[1].Value + m.Groups[2].Value, s.OwnerAuth);
             switch (r.Result)
             {

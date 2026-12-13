@@ -115,18 +115,7 @@ public sealed partial class OwnerConsole
                 await AskConfirmationAsync(cmd, say, ct);
                 return;
             }
-            var reply = cmd.Verb switch
-            {
-                SystemVerb.Status => await StatusTextAsync(ct),
-                SystemVerb.Phone => await PhoneTextAsync(ct),
-                SystemVerb.Log => await LogTextAsync(cmd, ct),
-                SystemVerb.Audit => await AuditTextAsync(cmd),
-                SystemVerb.Space => await SpaceTextAsync(ct),
-                _ => "Comando non gestito.",
-            };
-            await _audit.LogAsync("agent", "command.run", $"{cmd.Verb}{(cmd.Service is null ? "" : " " + cmd.Service)}",
-                new { verb = cmd.Verb.ToString(), service = cmd.Service, lines = cmd.Lines }, "ok", Environment.TickCount64 - started);
-            await say(reply);
+            await say(await ReadAsync(cmd, ct));
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
         {
@@ -135,6 +124,25 @@ public sealed partial class OwnerConsole
                 new { verb = cmd.Verb.ToString(), service = cmd.Service }, "error", Environment.TickCount64 - started);
             await say("⚠️ Non riesco a parlare con la dashboard del telefono: comando non eseguito.");
         }
+    }
+
+    /// <summary>A read-only command (status, phone, log, audit, space): the text, for the owner or the assistant.</summary>
+    public async Task<string> ReadAsync(SystemCommand cmd, CancellationToken ct)
+    {
+        if (cmd.NeedsConfirmation) throw new InvalidOperationException("questo comando cambia qualcosa: non è una lettura");
+        var started = Environment.TickCount64;
+        var reply = cmd.Verb switch
+        {
+            SystemVerb.Status => await StatusTextAsync(ct),
+            SystemVerb.Phone => await PhoneTextAsync(ct),
+            SystemVerb.Log => await LogTextAsync(cmd, ct),
+            SystemVerb.Audit => await AuditTextAsync(cmd),
+            SystemVerb.Space => await SpaceTextAsync(ct),
+            _ => "Comando non gestito.",
+        };
+        await _audit.LogAsync("agent", "command.run", $"{cmd.Verb}{(cmd.Service is null ? "" : " " + cmd.Service)}",
+            new { verb = cmd.Verb.ToString(), service = cmd.Service, lines = cmd.Lines }, "ok", Environment.TickCount64 - started);
+        return reply;
     }
 
     private async Task AskConfirmationAsync(SystemCommand cmd, Func<string, Task> say, CancellationToken ct)
