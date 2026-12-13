@@ -192,3 +192,28 @@ public class OwnerCommandWordsTests
         Assert.Equal(OwnerAction.Reply,
             OwnerCommandParser.Parse("rispondi che arrivo tra dieci minuti", "📥 Richiesta #42 da +391234567890").Action);
 }
+
+public class ClockAnswerTests
+{
+    private static readonly DateTimeOffset Now = new(2026, 12, 13, 15, 11, 0, TimeSpan.Zero);   // 16:11 in Rome
+
+    [Theory]
+    [InlineData("Che ore sono?")]
+    [InlineData("che ora è")]
+    [InlineData("che ore sono")]
+    public void Time(string text) =>
+        Assert.Equal("🕒 Sono le 16:11 di domenica 13 dicembre 2026.", OpenWA.Agent.Infrastructure.Reminders.ReminderParser.ClockAnswer(text, Now));
+
+    [Theory]
+    [InlineData("Che giorno è oggi?")]
+    [InlineData("che data è")]
+    [InlineData("quanti ne abbiamo oggi?")]
+    public void Date(string text) =>
+        Assert.Equal("📅 Oggi è domenica 13 dicembre 2026.", OpenWA.Agent.Infrastructure.Reminders.ReminderParser.ClockAnswer(text, Now));
+
+    [Theory]
+    [InlineData("che ore sono a New York?")]
+    [InlineData("ricordami alle 5 che ore sono")]
+    public void OtherQuestions_GoToTheAssistant(string text) =>
+        Assert.Null(OpenWA.Agent.Infrastructure.Reminders.ReminderParser.ClockAnswer(text, Now));
+}

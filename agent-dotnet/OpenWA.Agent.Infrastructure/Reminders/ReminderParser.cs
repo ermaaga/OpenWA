@@ -224,6 +224,24 @@ public static partial class ReminderParser
     }
 
     /// <summary>"lunedì 14/12/2026 10:30": the current time given to the model so it can work out dates.</summary>
+    /// <summary>"Che ore sono?", "che giorno è oggi?": answered by the code, the light model copies old answers.</summary>
+    public static string? ClockAnswer(string text, DateTimeOffset now)
+    {
+        var m = ClockRx().Match(text.Trim());
+        if (!m.Success) return null;
+        var local = TimeZoneInfo.ConvertTime(now, Rome);
+        var date = $"{DayNames[(int)local.DayOfWeek]} {local.Day} {MonthNames[local.Month - 1]} {local.Year}";
+        return m.Groups["time"].Success ? $"🕒 Sono le {local:HH:mm} di {date}." : $"📅 Oggi è {date}.";
+    }
+
+    private static readonly string[] MonthNames =
+        ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"];
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"^(?:(?<time>che\s+or[ae]\s+(?:sono|è|e')|che\s+ore\s+abbiamo|ora\s+esatta)|(?:che\s+giorno\s+(?:è|e'|siamo)|che\s+data\s+(?:è|e'|abbiamo)|quanti\s+ne\s+abbiamo)(?:\s+oggi)?)\s*\??\s*$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)]
+    private static partial System.Text.RegularExpressions.Regex ClockRx();
+
     public static string NowForModel(DateTimeOffset now)
     {
         var local = TimeZoneInfo.ConvertTime(now, Rome);

@@ -722,6 +722,11 @@ public sealed partial class TriageService
         }
         // reminders: list, cancel, snooze, or a request whose time is written in a common way
         if (await _reminders.TryHandleAsync(session, ownerChat, text, voice, Say)) return;
+        if (OpenWA.Agent.Infrastructure.Reminders.ReminderParser.ClockAnswer(text, DateTimeOffset.UtcNow) is { } clock)
+        {
+            await Say(clock);
+            return;
+        }
 
         // 3: triage commands written in full; 4: otherwise the model picks from the allowed actions
         var cmd = OwnerCommandParser.Parse(text, payload.QuotedMessage?.Body);
