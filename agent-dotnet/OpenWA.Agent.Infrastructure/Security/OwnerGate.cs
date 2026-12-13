@@ -159,6 +159,21 @@ public sealed partial class OwnerGate
             return new(GateStep.Handled);
         }
 
+        // Anything but the code drops the held request: a code given later, for another reason, must not run it.
+        if (_held is not null)
+        {
+            _held = null;
+            var no = OpenWA.Agent.Infrastructure.Assistant.PendingActions.YesNo(text) == false;
+            await _audit.LogAsync("owner", "auth.held_dropped",
+                no ? "Richiesta in attesa annullata dal titolare" : "Richiesta in attesa annullata: il titolare ha scritto altro",
+                outcome: "cancelled");
+            if (no)
+            {
+                await Say("👍 Annullato, non ho fatto nulla.");
+                return new(GateStep.Handled);
+            }
+        }
+
         return new(GateStep.Continue);
     }
 

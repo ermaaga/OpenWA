@@ -219,6 +219,24 @@ public sealed class OwnerGateTests : IDisposable
     }
 
     [Fact]
+    public async Task OtherMessage_DropsTheHeldRequest_SoALaterCodeDoesNotRunIt()
+    {
+        await Protected("riavvia grafana");
+        Assert.Equal(GateStep.Continue, await Send("che tempo fa domani?"));
+        var r = await _gate.HandleAsync("bot", Chat, "auth " + Code(), _settings, CancellationToken.None);
+        Assert.Equal(GateStep.Handled, r.Step);
+        Assert.Null(r.Held);
+    }
+
+    [Fact]
+    public async Task No_CancelsTheHeldRequest()
+    {
+        await Protected("riavvia grafana");
+        Assert.Equal(GateStep.Handled, await Send("no"));
+        Assert.Equal(GateStep.Continue, await Send(Code()));   // bare code: nothing held any more
+    }
+
+    [Fact]
     public async Task AuthMessage_OpensSession_UntilLogout()
     {
         Assert.Equal(GateStep.Handled, await Send("auth " + Code()));

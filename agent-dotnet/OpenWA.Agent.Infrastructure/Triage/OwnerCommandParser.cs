@@ -97,6 +97,8 @@ public static partial class OwnerCommandParser
     [GeneratedRegex(@"^progetto\b[\s:.\-–]*(.+)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex ProjectRx();
 
+    private static int Words(string s) => s.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
+
     public static OwnerCommand Parse(string text, string? quotedBody)
     {
         text = (text ?? string.Empty).Trim();
@@ -124,6 +126,10 @@ public static partial class OwnerCommandParser
         if (HelpRx().IsMatch(rest)) return new(OwnerAction.Help, code, null);
         if (DiscardedRx().IsMatch(rest)) return new(OwnerAction.Discarded, code, null);
         if (ReopenRx().IsMatch(rest)) return new(OwnerAction.Reopen, code, null);
+        // Words that start a sentence too ("ignora quello che ho detto", "scrivi una poesia"): without a request
+        // (#code or quoted summary), a long phrase is free text for the assistant, not a request command.
+        if (code is null && Words(rest) > 3 && (IssueRx().IsMatch(rest) || ReplyRx().IsMatch(rest) || SplitRx().IsMatch(rest) || IgnoreRx().IsMatch(rest)))
+            return new(OwnerAction.Unknown, code, rest);
         if (IssueRx().Match(rest) is { Success: true } issue) return new(OwnerAction.Issue, code, issue.Groups[1].Value.Trim());
         if (ReplyRx().Match(rest) is { Success: true } reply) return new(OwnerAction.Reply, code, reply.Groups[1].Value.Trim());
         if (SplitRx().Match(rest) is { Success: true } split)
