@@ -16,7 +16,18 @@ public sealed record PolicyDecision(PolicyVerdict Verdict, string Reason);
 public static partial class ClaudePolicy
 {
     private static readonly HashSet<string> ReadOnlyTools = new(StringComparer.Ordinal)
-        { "Read", "Glob", "Grep", "LS", "WebSearch", "WebFetch", "TodoWrite", "NotebookRead", "Task", "Agent", "ToolSearch" };
+        { "Read", "Glob", "Grep", "LS", "WebSearch", "TodoWrite", "NotebookRead", "Task", "Agent", "ToolSearch" };
+
+    /// <summary>
+    /// The phone's own services (dashboard, agent, OpenWA, n8n…) answer on these addresses: Claude never reaches them,
+    /// not even after "sì a tutto". From there it could stop services, reset the MFA or read logs.
+    /// </summary>
+    private static readonly string[] LocalMarkers =
+        { "localhost", "0.0.0.0", "[::1]", "::1]", "x-dash", "0x7f", "2130706433" };
+
+    /// <summary>Private IPv4 addresses in a command: loopback, home/office networks, Tailscale (100.64/10).</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?<![\d.])(?:127\.\d+|10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d+){0,2}(?![\d])")]
+    private static partial System.Text.RegularExpressions.Regex PrivateIpRx();
 
     private static readonly HashSet<string> FileWriteTools = new(StringComparer.Ordinal)
         { "Write", "Edit", "MultiEdit", "NotebookEdit" };
@@ -46,6 +57,14 @@ public static partial class ClaudePolicy
             if (root.Length > 0 && text.Contains(root.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
                 return new(PolicyVerdict.Deny, "bloccato: cartella protetta (contiene chiavi o dati dell'agent).");
 
+        if (tool == "WebFetch")
+        {
+            // Opening a page can carry data out in the address (a file or issue could ask for it): the owner sees it first.
+            var url = Str(input, "url") ?? "";
+            if (IsLocalUrl(url)) return new(PolicyVerdict.Deny, "bloccato: indirizzo interno del telefono o della rete locale.");
+            return new(PolicyVerdict.Ask, $"aprire la pagina web:\n{Trim(url, 300)}");
+        }
+
         if (ReadOnlyTools.Contains(tool))
         {
             if (tool is "Grep" or "Glob" && Str(input, "path") is var path)
@@ -73,11 +92,33 @@ public static partial class ClaudePolicy
         {
             var cmd = Str(input, "command") ?? "";
             if (EnvRx().IsMatch(cmd)) return new(PolicyVerdict.Deny, "bloccato: legge le variabili d'ambiente (contengono credenziali).");
+            var local = LocalMarkers.FirstOrDefault(m => cmd.Contains(m, StringComparison.OrdinalIgnoreCase))
+                        ?? (PrivateIpRx().Match(cmd) is { Success: true } ipm ? ipm.Value : null);
+            if (local is not null)
+                return new(PolicyVerdict.Deny, $"bloccato: i servizi del telefono ({local}) non sono raggiungibili da Claude.");
             var desc = Str(input, "description");
             return new(PolicyVerdict.Ask, $"eseguire il comando:\n```{Trim(cmd, 600)}```" + (string.IsNullOrWhiteSpace(desc) ? "" : $"\n({Trim(desc, 150)})"));
         }
 
         return new(PolicyVerdict.Ask, $"usare lo strumento {tool}: {Trim(raw, 400)}");
+    }
+
+    /// <summary>True for the phone itself, the home/office network and Tailscale: Claude's web pages are on the internet only.</summary>
+    public static bool IsLocalUrl(string url)
+    {
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https")) return true;
+        var host = u.IdnHost.Trim('[', ']').ToLowerInvariant();
+        if (host is "localhost" || host.EndsWith(".localhost", StringComparison.Ordinal) || host.EndsWith(".local", StringComparison.Ordinal) ||
+            host.EndsWith(".internal", StringComparison.Ordinal) || host.EndsWith(".ts.net", StringComparison.Ordinal) || !host.Contains('.') && !host.Contains(':'))
+            return true;
+        if (!System.Net.IPAddress.TryParse(host, out var ip)) return false;
+        if (System.Net.IPAddress.IsLoopback(ip) || ip.Equals(System.Net.IPAddress.Any) || ip.Equals(System.Net.IPAddress.IPv6Any)) return true;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+            return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6UniqueLocal;
+        var b = ip.GetAddressBytes();
+        return b[0] is 10 or 127 or 0 || b[0] == 169 && b[1] == 254 || b[0] == 172 && b[1] is >= 16 and <= 31 ||
+               b[0] == 192 && b[1] == 168 || b[0] == 100 && b[1] is >= 64 and <= 127;
     }
 
     private static string? Str(JsonElement e, string name) =>

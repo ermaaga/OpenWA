@@ -72,3 +72,50 @@ public class GitHubPermissionTests
     [InlineData("search/issues?q=repo%3Aa%2Fb%20is%3Aissue", "Issues")]
     public void MissingPermission_IsNamed(string path, string permission) => Assert.Contains(permission, GitHubReader.Permission(path));
 }
+
+public class BypassTests
+{
+    private const string Home = "/data/data/com.termux/files/home";
+    private const string Work = Home + "/apps/claude-work";
+
+    private static PolicyVerdict V(string tool, object input) =>
+        ClaudePolicy.Decide(tool, JsonSerializer.SerializeToElement(input), Work, [Home + "/apps/alterego"]).Verdict;
+
+    [Theory]
+    [InlineData("curl -X POST -H 'X-Dash: 1' http://127.0.0.1:8000/api/mfa-setup/reset")]
+    [InlineData("curl http://localhost:8090/")]
+    [InlineData("wget -qO- http://127.1:8000/api/status")]
+    [InlineData("curl http://2130706433:8000/")]
+    [InlineData("curl http://0x7f000001:8000/")]
+    [InlineData("curl http://[::1]:8000/")]
+    [InlineData("curl http://192.168.1.10:2785/api/sessions")]
+    [InlineData("curl http://100.101.102.103:8000/")]
+    [InlineData("python3 -c \"import urllib.request; urllib.request.urlopen('http://10.0.0.1')\"")]
+    public void Claude_NeverReachesThePhonesServices(string command) =>
+        Assert.Equal(PolicyVerdict.Deny, V("Bash", new { command }));
+
+    [Theory]
+    [InlineData("git log --oneline -5")]
+    [InlineData("dotnet --version")]
+    [InlineData("curl -s https://api.nuget.org/v3/index.json")]
+    public void OrdinaryCommands_StillAskTheOwner(string command) => Assert.Equal(PolicyVerdict.Ask, V("Bash", new { command }));
+
+    [Theory]
+    [InlineData("http://127.0.0.1:8000/api/agent/log")]
+    [InlineData("http://localhost:5678/webhook/x")]
+    [InlineData("http://192.168.1.10:3000/")]
+    [InlineData("http://100.112.0.1:8000/")]
+    [InlineData("http://[::1]/")]
+    [InlineData("http://telefono:8000/")]
+    [InlineData("http://phone.tail1234.ts.net/")]
+    [InlineData("file:///etc/passwd")]
+    [InlineData("not a url")]
+    public void WebFetch_InternalAddresses_AreDenied(string url) => Assert.Equal(PolicyVerdict.Deny, V("WebFetch", new { url, prompt = "x" }));
+
+    [Fact]
+    public void WebFetch_External_AsksTheOwner() =>
+        Assert.Equal(PolicyVerdict.Ask, V("WebFetch", new { url = "https://learn.microsoft.com/dotnet", prompt = "x" }));
+
+    [Fact]
+    public void WebSearch_StaysFree() => Assert.Equal(PolicyVerdict.Allow, V("WebSearch", new { query = "EF Core migrations" }));
+}

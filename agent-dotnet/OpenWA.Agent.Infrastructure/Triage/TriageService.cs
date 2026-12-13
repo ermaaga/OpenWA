@@ -786,6 +786,8 @@ public sealed partial class TriageService
                     await Say(ProjectsText());
                     return;
                 case OwnerAction.Project when cmd.Text is { } pt && RepoCommandRx().Match(pt) is { Success: true } rm:
+                    // Where code is downloaded and issues are written: a configuration change, magic word.
+                    if (!await elevate()) return;
                     await SetRepoAsync(rm.Groups[1].Value.Trim(), rm.Groups[2].Value, Say);
                     return;
                 case OwnerAction.Reopen:
@@ -1115,13 +1117,15 @@ public sealed partial class TriageService
             await say("Quale richiesta riapro? Es. #12 riapri (scrivi \"scartate\" per vedere i codici).");
             return;
         }
+        string? stillBlocked = null;
         var reopened = await _store.UpdateAsync(state =>
         {
             var r = state.Requests.FirstOrDefault(x => x.Code == code);
             if (r is null || r.Status != TriageStatus.Closed) return r is null ? (bool?)null : false;
             // Treated as a real request: summarised again at the next check.
             r.Status = TriageStatus.Collecting;
-            if (r.Outcome == "auto-spam") _db.Unblacklist(OwnerCommandParser.Digits(r.ChatId));
+            // Unblocking a number needs the magic word: reopening does not do it.
+            if (_db.IsBlacklisted(OwnerCommandParser.Digits(r.ChatId))) stillBlocked = OwnerCommandParser.Digits(r.ChatId);
             r.Kind = TriageKind.Request;
             r.Ready = true;
             r.ReadyReason = "riaperta dal titolare";
@@ -1135,7 +1139,8 @@ public sealed partial class TriageService
         });
         await say(reopened switch
         {
-            true => $"✅ Richiesta #{code} riaperta: ti mando il riepilogo. La persona non ha ricevuto risposte, scrivile tu con #{code} rispondi: …",
+            true => $"✅ Richiesta #{code} riaperta: ti mando il riepilogo. La persona non ha ricevuto risposte, scrivile tu con #{code} rispondi: …" +
+                    (stillBlocked is null ? "" : $"\n🚫 Il numero +{stillBlocked} resta in blacklist: per sbloccarlo scrivi «sblocca {stillBlocked}» (ti chiedo la parola magica)."),
             false => $"La richiesta #{code} è già aperta.",
             _ => $"Non trovo la richiesta #{code} (le chiuse si cancellano dopo i giorni di conservazione).",
         });

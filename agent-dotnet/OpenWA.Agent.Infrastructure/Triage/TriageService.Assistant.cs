@@ -42,8 +42,10 @@ public static class OwnerToolLevels
         ["blacklist_add"] = ToolLevel.Action,
         ["create_issue"] = ToolLevel.Action,
         ["comment_issue"] = ToolLevel.Action,
-        ["run_flow"] = ToolLevel.Action,
+
         ["blacklist_remove"] = ToolLevel.Sensitive,
+        // An n8n flow can do anything: like «flusso …» written in full, magic word.
+        ["run_flow"] = ToolLevel.Sensitive,
         ["service_control"] = ToolLevel.Sensitive,
         ["cleanup_backups"] = ToolLevel.Sensitive,
     };

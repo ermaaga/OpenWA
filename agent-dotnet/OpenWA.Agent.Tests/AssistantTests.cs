@@ -271,13 +271,13 @@ public class OwnerToolLevelTests
     [InlineData("blacklist_add")]
     [InlineData("create_issue")]
     [InlineData("comment_issue")]
-    [InlineData("run_flow")]
     public void Actions_NeedConfirmation(string tool) => Assert.Equal(ToolLevel.Action, OwnerToolLevels.Of(tool));
 
     [Theory]
     [InlineData("blacklist_remove")]
     [InlineData("service_control")]
     [InlineData("cleanup_backups")]
+    [InlineData("run_flow")]
     public void SensitiveActions_NeedMagicWordAndConfirmation(string tool) => Assert.Equal(ToolLevel.Sensitive, OwnerToolLevels.Of(tool));
 }
 
