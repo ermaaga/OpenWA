@@ -51,6 +51,9 @@ public static class DependencyInjection
         {
             client.BaseAddress = new Uri(options.DashboardUrl);
             client.DefaultRequestHeaders.Add("X-Dash", "1");
+            // Read at every client: the dashboard creates the file on its first start.
+            if (options.DashboardSecretFile is { Length: > 0 } f && File.Exists(f))
+                client.DefaultRequestHeaders.Add("X-Dash-Internal", File.ReadAllText(f).Trim());
             client.Timeout = TimeSpan.FromSeconds(90); // restarting Tailscale waits for the old process to exit
         });
         services.AddSingleton<WhatsAppSender>();

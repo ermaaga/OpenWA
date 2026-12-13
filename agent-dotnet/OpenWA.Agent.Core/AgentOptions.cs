@@ -10,6 +10,11 @@ public class AgentOptions
     public string TriageFile { get; set; } = "triage.json";
     public string TriageStateFile { get; set; } = "triage-state.json";
     public string GitHubTokenFile { get; set; } = "github.key";
+    /// <summary>
+    /// The dashboard's internal key (header X-Dash-Internal): the agent asks the dashboard for actions the owner has
+    /// already confirmed with the magic word on WhatsApp. Empty: the dashboard asks for the magic word itself.
+    /// </summary>
+    public string DashboardSecretFile { get; set; } = string.Empty;
     /// <summary>Base32 TOTP secret of the owner's authenticator app (owner_auth in triage.json).</summary>
     public string TotpSecretFile { get; set; } = "totp.key";
     /// <summary>Owner session, failed attempts and lockout, kept across restarts.</summary>
