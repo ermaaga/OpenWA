@@ -397,15 +397,25 @@ public sealed partial class TriageService
                     return preview is null ? new(refusal ?? "Niente da pulire.")
                         : Propose("cleanup_backups", preview, (say, c) => _console.ExecuteConfirmedAsync(cmd, label!, say, c));
                 }),
-            Tool("ask_claude", "Affida a Claude un lavoro complesso (codice, architettura, analisi, ricerche sul web, testi lunghi). " +
-                               "Claude risponde dopo qualche minuto, direttamente al titolare.",
-                Params(("task", "string", "cosa deve fare Claude, con tutti i dettagli utili", true)),
+            Tool("ask_claude", "Affida a Claude un lavoro sul codice o sui file di un progetto (analisi del codice, architettura, come risolvere " +
+                               "una issue, modifiche al codice) o un'analisi lunga che i tuoi strumenti non coprono. Con project, Claude lavora " +
+                               "su una copia aggiornata del repository. Risponde dopo qualche minuto, direttamente al titolare.",
+                Params(("task", "string", "cosa deve fare Claude, con tutti i dettagli utili", true),
+                       ("project", "string", "progetto su cui lavorare (es. auxilia), se la richiesta riguarda il suo codice", false),
+                       ("issue", "integer", "numero di una issue del progetto da analizzare (facoltativo)", false),
+                       ("branch", "string", "branch, solo se il titolare lo indica", false)),
                 async (a, _) =>
                 {
                     var task = Str(a, "task") ?? ownerText;
-                    var projects = string.Join(", ", _db.Projects().Where(p => p.Ours && p.Repo is not null).Select(p => $"{p.Name} = {p.Repo}"));
-                    var job = $"{task}\n\n(Richiesta del titolare: «{ownerText}». Progetti e repository GitHub: {(projects.Length == 0 ? "nessuno" : projects)}.)";
-                    await _claude.SubmitAsync(new OpenWA.Agent.Infrastructure.Claude.ClaudeJob(session, ownerChat, job, voice), say);
+                    OpenWA.Agent.Infrastructure.Claude.ClaudeProject? target = null;
+                    if (Str(a, "project") is { } name)
+                    {
+                        var (p, error) = GitHubReader.Resolve(name, _db.Projects());
+                        if (p is null) return new(error!);
+                        target = new(p.Name, p.Repo!, Str(a, "branch"), Int(a, "issue") is > 0 and var n ? n : null);
+                    }
+                    var job = $"{task}\n\n(Richiesta del titolare: «{ownerText}».)";
+                    await _claude.SubmitAsync(new OpenWA.Agent.Infrastructure.Claude.ClaudeJob(session, ownerChat, job, voice, target), say);
                     return new("", EndsTurn: true);
                 }),
         ];

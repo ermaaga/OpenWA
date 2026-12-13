@@ -160,6 +160,8 @@ public sealed partial class GitHubReader
             throw new InvalidOperationException((int)res.StatusCode switch
             {
                 401 => "GitHub: chiave non valida o scaduta",
+                403 when text.Contains("not accessible by personal access token", StringComparison.OrdinalIgnoreCase) =>
+                    $"GitHub: la chiave non ha il permesso per questo ({Permission(path)}): va aggiunto nelle impostazioni del token su GitHub",
                 403 or 429 => "GitHub: permesso negato o troppe richieste, riprova tra poco",
                 404 => "GitHub: non trovato (o la chiave non vede questo repository)",
                 422 => "GitHub: ricerca non valida",
@@ -168,6 +170,13 @@ public sealed partial class GitHubReader
         }
         return JsonDocument.Parse(text);
     }
+
+    /// <summary>The fine-grained token permission a path needs.</summary>
+    public static string Permission(string path) =>
+        path.Contains("/commits", StringComparison.Ordinal) || path.Contains("/contents", StringComparison.Ordinal) || path.Contains("/branches", StringComparison.Ordinal)
+            ? "«Contents: Read-only»"
+            : path.Contains("/pulls", StringComparison.Ordinal) || path.Contains("is%3Apr", StringComparison.Ordinal) ? "«Pull requests: Read-only»"
+            : "«Issues: Read-only»";
 
     private static string Date(string? iso) =>
         DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var d)

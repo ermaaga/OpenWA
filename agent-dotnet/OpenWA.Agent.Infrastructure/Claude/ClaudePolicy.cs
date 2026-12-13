@@ -62,7 +62,9 @@ public static partial class ClaudePolicy
             var file = Str(input, "file_path") ?? Str(input, "notebook_path") ?? "";
             var full = Resolve(file, workDir);
             var inWork = IsInside(full, workDir) && full != Normalize(workDir) && !full.Contains("/.claude", StringComparison.Ordinal) &&
-                         !full.EndsWith("CLAUDE.md", StringComparison.OrdinalIgnoreCase) && !full.EndsWith(".mcp.json", StringComparison.OrdinalIgnoreCase);
+                         !full.EndsWith("CLAUDE.md", StringComparison.OrdinalIgnoreCase) && !full.EndsWith(".mcp.json", StringComparison.OrdinalIgnoreCase) &&
+                         // git's own folder: hooks and config there would run programs when the agent updates the copy
+                         !full.Contains("/.git/", StringComparison.Ordinal) && !full.EndsWith("/.git", StringComparison.Ordinal);
             if (inWork) return new(PolicyVerdict.Allow, "file nella cartella di lavoro");
             return new(PolicyVerdict.Ask, (tool == "Write" ? "scrivere il file " : "modificare il file ") + full);
         }
