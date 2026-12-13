@@ -7,13 +7,16 @@ namespace OpenWA.Agent.Infrastructure.Assistant;
 
 /// <summary>
 /// What a tool may do, decided in code (never by the model):
-/// Free runs at once; Private needs the magic word; Action needs the owner's confirmation;
-/// Sensitive needs both. Phase 1 has no Action/Sensitive tools: they are refused.
+/// Free runs at once; Private needs the magic word; Action is only proposed and runs after the owner's "sì";
+/// Sensitive needs both the magic word and the "sì".
 /// </summary>
 public enum ToolLevel { Free, Private, Action, Sensitive }
 
-/// <summary>A tool's answer. EndsTurn: the tool already told the owner everything (the text, if any, is sent as is).</summary>
-public sealed record ToolResult(string Text, string Source = "", bool EndsTurn = false);
+/// <summary>
+/// A tool's answer. EndsTurn: the tool already told the owner everything (the text, if any, is sent as is).
+/// Proposal: what an Action/Sensitive tool wants to do; the assistant never runs it, the owner's "sì" does.
+/// </summary>
+public sealed record ToolResult(string Text, string Source = "", bool EndsTurn = false, ProposedAction? Proposal = null);
 
 public sealed record AssistantTool(string Name, string Description, JsonObject Parameters, ToolLevel Level,
     Func<JsonElement, CancellationToken, Task<ToolResult>> Run);
@@ -49,12 +52,14 @@ public sealed class OwnerAssistant
     public static readonly TimeSpan TimeLimit = TimeSpan.FromSeconds(90);
 
     private readonly IAssistantModel _model;
+    private readonly PendingActions _pending;
     private readonly AuditLog _audit;
     private readonly ILogger<OwnerAssistant> _logger;
 
-    public OwnerAssistant(IAssistantModel model, AuditLog audit, ILogger<OwnerAssistant> logger)
+    public OwnerAssistant(IAssistantModel model, PendingActions pending, AuditLog audit, ILogger<OwnerAssistant> logger)
     {
         _model = model;
+        _pending = pending;
         _audit = audit;
         _logger = logger;
     }
@@ -96,6 +101,14 @@ public sealed class OwnerAssistant
                     var name = Name(call);
                     var result = await RunToolAsync(byName.GetValueOrDefault(name), name, call?["function"]?["arguments"], cts.Token);
                     used.Add(name);
+                    if (result.Proposal is { } proposal && byName.GetValueOrDefault(name)?.Level is ToolLevel.Action or ToolLevel.Sensitive)
+                    {
+                        // Proposed, not done: it waits for the owner's "sì". One action per turn.
+                        _pending.Set(proposal with { Level = byName[name].Level });
+                        await _audit.LogAsync("agent", "assistant.proposal", proposal.Preview,
+                            new { tool = name, level = byName[name].Level.ToString() }, "pending");
+                        return new(AssistantStatus.Done, proposal.Preview + "\n\nConfermi? Rispondi *sì* o *no*.", used);
+                    }
                     if (result.EndsTurn) return new(AssistantStatus.Done, string.IsNullOrWhiteSpace(result.Text) ? null : result.Text, used);
                     messages.Add(new JsonObject { ["role"] = "tool", ["tool_call_id"] = id, ["content"] = Wrap(result) });
                 }
@@ -119,12 +132,6 @@ public sealed class OwnerAssistant
         {
             await _audit.LogAsync("agent", "assistant.tool", $"Strumento inesistente: {Short(name, 60)}", new { tool = Short(name, 60) }, "denied");
             return new($"Lo strumento «{name}» non esiste.");
-        }
-        if (tool.Level is ToolLevel.Action or ToolLevel.Sensitive)
-        {
-            // Not in phase 1: the owner writes the command himself.
-            await _audit.LogAsync("agent", "assistant.tool", $"{name}: azione non permessa all'assistente", new { tool = name }, "denied");
-            return new("Questa azione non la puoi eseguire tu: indica al titolare il comando esatto da scrivere.");
         }
         JsonElement args;
         try

@@ -129,6 +129,35 @@ public sealed partial class GitHubIssues
 
     public bool HasToken => File.Exists(_tokenFile) && new FileInfo(_tokenFile).Length > 0;
 
+    /// <summary>Adds a comment to an issue or pull request; returns its link.</summary>
+    public async Task<string> CommentAsync(string repo, int number, string body, bool dryRun, CancellationToken ct = default)
+    {
+        if (!RepoRx().IsMatch(repo) || number <= 0) throw new ArgumentException($"Issue non valida: {repo}#{number}");
+        if (dryRun)
+        {
+            _logger.LogInformation("[DRY RUN] GitHub comment on {Repo}#{Number}:\n{Body}", repo, number, body);
+            return $"https://github.com/{repo}/issues/{number}#(dry-run)";
+        }
+        var token = (await File.ReadAllTextAsync(_tokenFile, ct)).Trim();
+        var client = _factory.CreateClient("GitHub");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"https://api.github.com/repos/{repo}/issues/{number}/comments")
+        {
+            Content = JsonContent.Create(new { body }),
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var response = await client.SendAsync(request, ct);
+        var text = await response.Content.ReadAsStringAsync(ct);
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"GitHub {(int)response.StatusCode}: " + ((int)response.StatusCode switch
+            {
+                401 => "token non valido o scaduto",
+                403 => "il token non può commentare su questo repository",
+                404 => "issue non trovata o non accessibile con questo token",
+                _ => text[..Math.Min(text.Length, 200)],
+            }));
+        return JsonDocument.Parse(text).RootElement.GetProperty("html_url").GetString()!;
+    }
+
     public async Task<string> CreateAsync(string repo, string title, string body, bool dryRun, CancellationToken ct = default)
     {
         if (!RepoRx().IsMatch(repo)) throw new ArgumentException($"Repository non valido: {repo}");

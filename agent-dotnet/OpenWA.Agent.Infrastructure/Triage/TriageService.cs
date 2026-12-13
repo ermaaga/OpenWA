@@ -44,6 +44,7 @@ public sealed partial class TriageService
     private readonly OpenWA.Agent.Infrastructure.Llm.LlmClient _llm;
     private readonly OpenWA.Agent.Infrastructure.Assistant.OwnerAssistant _assistant;
     private readonly OpenWA.Agent.Infrastructure.GitHub.GitHubReader _github;
+    private readonly OpenWA.Agent.Infrastructure.Assistant.PendingActions _pending;
     private readonly AuditLog _audit;
     private readonly ILogger<TriageService> _logger;
 
@@ -52,8 +53,9 @@ public sealed partial class TriageService
         MediaService media, ReminderService reminders, AgentDb db, OpenWA.Agent.Infrastructure.Claude.ClaudeBridge claude,
         OpenWA.Agent.Infrastructure.N8n.N8nBridge n8n, OpenWA.Agent.Infrastructure.Llm.LlmClient llm,
         OpenWA.Agent.Infrastructure.Assistant.OwnerAssistant assistant, OpenWA.Agent.Infrastructure.GitHub.GitHubReader github,
-        AuditLog audit, ILogger<TriageService> logger)
+        OpenWA.Agent.Infrastructure.Assistant.PendingActions pending, AuditLog audit, ILogger<TriageService> logger)
     {
+        _pending = pending;
         _llm = llm;
         _assistant = assistant;
         _github = github;
@@ -676,6 +678,9 @@ public sealed partial class TriageService
             }
             await _whatsApp.SendAsync(session, ownerChat, message, s.DryRun, ct);
         }
+
+        // An action the assistant proposed: "sì" runs it (Sensitive ones need the session), "no" or anything else drops it.
+        if (await TryConfirmPendingAsync(text, Say, elevate, ct)) return;
 
         // Basic commands (contacts' requests, issues, reminders, blacklist) need no code; phone commands and Claude do.
         // 0: "sì"/"no" to an action Claude is waiting for ("no" needs no code)

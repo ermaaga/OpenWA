@@ -46,10 +46,27 @@ public class OwnerAssistantTests
     private readonly FakeModel _model = new();
     private readonly OwnerAssistant _assistant;
     private readonly List<string> _ran = [];
+    private readonly List<string> _executed = [];
+    private readonly ManualClock _clock = new(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+    private readonly PendingActions _pending;
     private int _elevations;
 
-    public OwnerAssistantTests() =>
-        _assistant = new OwnerAssistant(_model, new AuditLog("", NullLogger<AuditLog>.Instance), NullLogger<OwnerAssistant>.Instance);
+    public OwnerAssistantTests()
+    {
+        _pending = new PendingActions(_clock);
+        _assistant = new OwnerAssistant(_model, _pending, new AuditLog("", NullLogger<AuditLog>.Instance), NullLogger<OwnerAssistant>.Instance);
+    }
+
+    /// <summary>An action tool: proposes, never does; the proposal's Execute records what would happen.</summary>
+    private AssistantTool ActionTool(string name, ToolLevel level, bool valid = true) =>
+        new(name, name, new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() }, level, (_, _) =>
+        {
+            _ran.Add(name);
+            return Task.FromResult(valid
+                ? new ToolResult("anteprima", Proposal: new ProposedAction(name, ToolLevel.Free, $"Faccio {name}",
+                    (_, _) => { _executed.Add(name); return Task.CompletedTask; }))
+                : new ToolResult("Richiesta non trovata"));
+        });
 
     private AssistantTool Tool(string name, ToolLevel level, string result = "dati", bool ends = false) =>
         new(name, name, new JsonObject { ["type"] = "object", ["properties"] = new JsonObject() }, level, (_, _) =>
@@ -116,16 +133,56 @@ public class OwnerAssistantTests
         Assert.Empty(_ran);
     }
 
-    [Theory]
-    [InlineData(ToolLevel.Action)]
-    [InlineData(ToolLevel.Sensitive)]
-    public async Task ActionTools_AreRefusedInPhaseOne(ToolLevel level)
+    [Fact]
+    public async Task Action_IsOnlyProposed_WithThePreview_AndWaitsForTheOwner()
     {
-        _model.Replies.Enqueue(FakeModel.Call("restart"));
-        _model.Replies.Enqueue(FakeModel.Answer("Scrivi «riavvia openwa»."));
-        await Run(true, Tool("restart", level));
+        _model.Replies.Enqueue(FakeModel.Call("reply_contact"));
+        var r = await Run(false, ActionTool("reply_contact", ToolLevel.Action));
+        Assert.Equal(AssistantStatus.Done, r.Status);
+        Assert.StartsWith("Faccio reply_contact", r.Text);
+        Assert.Contains("Confermi?", r.Text);
+        Assert.Empty(_executed);                                 // nothing done
+        Assert.Equal(0, _elevations);                            // Action: no magic word
+        Assert.Equal(ToolLevel.Action, _pending.Current!.Level); // the level comes from the tool, not the proposal
+        Assert.Single(_model.Sent);
+    }
+
+    [Fact]
+    public async Task Action_WithInvalidData_GoesBackToTheModel()
+    {
+        _model.Replies.Enqueue(FakeModel.Call("archive_request"));
+        _model.Replies.Enqueue(FakeModel.Answer("Quale richiesta?"));
+        var r = await Run(false, ActionTool("archive_request", ToolLevel.Action, valid: false));
+        Assert.Equal("Quale richiesta?", r.Text);
+        Assert.Null(_pending.Current);
+    }
+
+    [Fact]
+    public async Task Sensitive_WithoutSession_IsHeld_AndProposesNothing()
+    {
+        _model.Replies.Enqueue(FakeModel.Call("service_control"));
+        var r = await Run(false, ActionTool("service_control", ToolLevel.Sensitive));
+        Assert.Equal(AssistantStatus.Held, r.Status);
         Assert.Empty(_ran);
-        Assert.Contains("non la puoi eseguire", _model.Sent[1].Last()!["content"]!.GetValue<string>());
+        Assert.Null(_pending.Current);
+    }
+
+    [Fact]
+    public async Task Sensitive_WithSession_IsProposedAsSensitive()
+    {
+        _model.Replies.Enqueue(FakeModel.Call("service_control"));
+        await Run(true, ActionTool("service_control", ToolLevel.Sensitive));
+        Assert.Equal(ToolLevel.Sensitive, _pending.Current!.Level);
+        Assert.Empty(_executed);
+    }
+
+    [Fact]
+    public async Task AProposalFromAReadTool_IsIgnored()
+    {
+        _model.Replies.Enqueue(FakeModel.Call("projects"));
+        _model.Replies.Enqueue(FakeModel.Answer("ok"));
+        await Run(false, ActionTool("projects", ToolLevel.Free));
+        Assert.Null(_pending.Current);
     }
 
     [Fact]
@@ -206,9 +263,22 @@ public class OwnerToolLevelTests
     [Fact]
     public void ToolsWithoutALevel_CannotBeBuilt() => Assert.Throws<ArgumentException>(() => OwnerToolLevels.Of("new_tool"));
 
-    [Fact]
-    public void PhaseOne_HasNoActionTools() =>
-        Assert.DoesNotContain(OwnerToolLevels.All.Values, l => l is ToolLevel.Action or ToolLevel.Sensitive);
+    [Theory]
+    [InlineData("reply_contact")]
+    [InlineData("issue_from_request")]
+    [InlineData("archive_request")]
+    [InlineData("reopen_request")]
+    [InlineData("blacklist_add")]
+    [InlineData("create_issue")]
+    [InlineData("comment_issue")]
+    [InlineData("run_flow")]
+    public void Actions_NeedConfirmation(string tool) => Assert.Equal(ToolLevel.Action, OwnerToolLevels.Of(tool));
+
+    [Theory]
+    [InlineData("blacklist_remove")]
+    [InlineData("service_control")]
+    [InlineData("cleanup_backups")]
+    public void SensitiveActions_NeedMagicWordAndConfirmation(string tool) => Assert.Equal(ToolLevel.Sensitive, OwnerToolLevels.Of(tool));
 }
 
 public class GitHubReaderTests
@@ -324,4 +394,44 @@ public sealed class OwnerGatePhrasesTests : IDisposable
         _clock.Advance(TimeSpan.FromMinutes(6));
         Assert.Equal(GateStep.Continue, await Send(Code()));
     }
+}
+
+public class PendingActionsTests
+{
+    private readonly ManualClock _clock = new(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+
+    private static ProposedAction Action(string name = "x") => new(name, ToolLevel.Action, "anteprima", (_, _) => Task.CompletedTask);
+
+    [Fact]
+    public void Proposal_Expires()
+    {
+        var p = new PendingActions(_clock);
+        p.Set(Action());
+        _clock.Advance(PendingActions.ConfirmFor + TimeSpan.FromSeconds(1));
+        Assert.Null(p.Current);
+    }
+
+    [Fact]
+    public void Take_WorksOnce_AndOnlyForTheCurrentProposal()
+    {
+        var p = new PendingActions(_clock);
+        var first = Action("first");
+        p.Set(first);
+        var second = Action("second");
+        p.Set(second);                       // a new proposal replaces the old one
+        Assert.False(p.Take(first));
+        Assert.True(p.Take(second));
+        Assert.False(p.Take(second));
+    }
+
+    [Theory]
+    [InlineData("sì", true)]
+    [InlineData("Si!", true)]
+    [InlineData("ok", true)]
+    [InlineData("confermo", true)]
+    [InlineData("no", false)]
+    [InlineData("annulla", false)]
+    [InlineData("sì ma cambia il testo", null)]
+    [InlineData("quante issue ci sono?", null)]
+    public void YesNo(string text, bool? expected) => Assert.Equal(expected, PendingActions.YesNo(text));
 }

@@ -145,6 +145,56 @@ public sealed partial class OwnerConsole
         return reply;
     }
 
+    /// <summary>
+    /// What a start/stop/restart/cleanup would do, checked against the dashboard: (preview, label) or a refusal.
+    /// Nothing is done here.
+    /// </summary>
+    public async Task<(string? Preview, string? Label, string? Refusal)> PreviewAsync(SystemCommand cmd, CancellationToken ct)
+    {
+        if (!cmd.NeedsConfirmation) return (null, null, "non è un'azione");
+        if (cmd.Verb == SystemVerb.Cleanup)
+        {
+            var info = await _dashboard.StorageAsync(ct);
+            if (info.Plan.Count == 0) return (null, null, $"🧹 Non ci sono backup vecchi da cancellare. Spazio libero: {Size(info.Free)}.");
+            var sb = new StringBuilder($"🧹 Cancello {info.Plan.Count} backup vecchi e libero {Size(info.PlanTotal)}:\n");
+            foreach (var g in info.Plan.GroupBy(i => i.Reason))
+                sb.Append($"• {g.Count()} × {g.Key} ({Size(g.Sum(i => i.Size))})\n");
+            sb.Append("Tengo sempre la copia più recente di ognuno.");
+            return (sb.ToString(), "i backup vecchi", null);
+        }
+        var (services, _) = await _dashboard.StatusAsync(ct);
+        var s = services.FirstOrDefault(x => x.Name.Equals(cmd.Service, StringComparison.OrdinalIgnoreCase));
+        if (s is null || s.Protect == "self")
+        {
+            await _audit.LogAsync("agent", "command.refused", $"{cmd.Verb} {cmd.Service}: non permesso", outcome: "denied");
+            return (null, null, $"⛔ {cmd.Service} non si può {Verb(cmd.Verb)} da qui.");
+        }
+        if (cmd.Verb == SystemVerb.Start && s.Running) return (null, null, $"{s.Label} è già attivo.");
+        if (cmd.Verb == SystemVerb.Stop && !s.Running) return (null, null, $"{s.Label} è già fermo.");
+        return ($"⚙️ {Capitalize(Verb(cmd.Verb))} {s.Label}.{Warning(cmd, s.Name)}", s.Label, null);
+    }
+
+    /// <summary>Runs an action the owner has already confirmed elsewhere (the assistant's "sì").</summary>
+    public async Task ExecuteConfirmedAsync(SystemCommand cmd, string label, Func<string, Task> say, CancellationToken ct)
+    {
+        await _audit.LogAsync("owner", "confirm.answer", "Confermato: " + Describe(cmd, label),
+            new { yes = true, verb = cmd.Verb.ToString(), service = cmd.Service, source = "assistant" }, "ok");
+        await ExecuteActionAsync(cmd, label, say, ct);
+    }
+
+    private static string Warning(SystemCommand cmd, string name)
+    {
+        var remote = name.Equals(RemoteAccessService, StringComparison.OrdinalIgnoreCase);
+        return (cmd.Verb, ChannelServices.Contains(name), remote) switch
+        {
+            (SystemVerb.Stop, true, _) => "\n⚠️ Attenzione: dopo non potrai più scrivermi finché non lo riaccendi dalla dashboard.",
+            (SystemVerb.Restart, true, _) => "\nDurante il riavvio (circa un minuto) non riceverò messaggi.",
+            (SystemVerb.Stop, _, true) => "\n⚠️ Attenzione: perdi la dashboard e l'SSH da fuori casa. WhatsApp continua a funzionare: per riaccenderlo scrivimi «avvia tailscale».",
+            (SystemVerb.Restart, _, true) => "\nPer qualche secondo la dashboard e l'SSH da fuori non rispondono; WhatsApp continua a funzionare.",
+            _ => "",
+        };
+    }
+
     private async Task AskConfirmationAsync(SystemCommand cmd, Func<string, Task> say, CancellationToken ct)
     {
         if (cmd.Verb == SystemVerb.Cleanup)
