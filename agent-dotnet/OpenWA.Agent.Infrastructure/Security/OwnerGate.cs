@@ -40,6 +40,18 @@ public sealed partial class OwnerGate
     private readonly ILogger<OwnerGate> _logger;
     /// <summary>Session and chat the owner last wrote from: where the "session expired" notice goes.</summary>
     private (string Session, string Chat)? _lastOwnerChannel;
+    /// <summary>Sent after the magic word when nothing was waiting for it: what the owner can ask now.</summary>
+    public const string SessionOpenedText =
+        "🔓 Sessione aperta. Ora puoi chiedermi, anche a parole tue:\n" +
+        "• *GitHub*: «issue aperte», «dettaglio issue 12», «ultimi commit», «pull request»\n" +
+        "• *Telefono*: «stato», «telefono», «spazio», «log openwa», «audit»\n" +
+        "• *Servizi*: «riavvia openwa», «avvia n8n», «ferma llm» (ti chiedo conferma)\n" +
+        "• *Claude*: «claude: …» o una domanda complessa, ci lavora lui\n" +
+        "• *n8n*: «flussi», «flusso eco ciao»\n" +
+        "• *Contatti*: «aperte», «#12 rispondi: …», «#12 issue», «#12 ignora», «blacklist 333…»\n" +
+        "• *Promemoria*: «ricordami domani alle 9 di …»\n" +
+        "«esci» chiude la sessione, «aiuto» per l'elenco completo.";
+
     private HeldOwnerMessage? _held;
     /// <summary>The owner wrote "auth" alone: for a while the bare code is accepted even without a held request.</summary>
     private DateTimeOffset _codeWantedUntil = DateTimeOffset.MinValue;
@@ -104,7 +116,7 @@ public sealed partial class OwnerGate
                         await Say("🔓 Giusta: procedo con la tua richiesta.");
                         return new(GateStep.Resume, held);
                     }
-                    await Say("🔓 Sessione aperta. Scrivi «esci» per chiuderla.");
+                    await Say(SessionOpenedText);
                     break;
                 case AuthResult.WrongCode:
                 case AuthResult.Replayed:
